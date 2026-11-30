@@ -28,7 +28,7 @@ jobs:
       - name: Check out Antelope
         uses: actions/checkout@v6
         with:
-          repository: microsoft/antelope
+          repository: scaspin/antelope
           ref: main
           path: antelope
           token: ${{ secrets.ANTELOPE_TOKEN }}
