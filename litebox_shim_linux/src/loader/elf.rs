@@ -4,12 +4,18 @@
 //! ELF loader for LiteBox
 
 use alloc::{ffi::CString, vec::Vec};
+use litebox::mm::page::{NonZeroAddress, NonZeroPageSize};
 use litebox::{
     fs::{Mode, OFlags},
-    mm::linux::{CreatePagesFlags, MappingError, PAGE_SIZE},
+    platform::RawConstPointer,
     utils::{ReinterpretSignedExt, TruncateExt},
 };
-use litebox_common_linux::{MapFlags, errno::Errno, loader::ElfParsedFile};
+use litebox_common_linux::{
+    MapFlags, PAGE_SIZE,
+    errno::Errno,
+    loader::ElfParsedFile,
+    vmem::{CreatePagesFlags, MappingError},
+};
 use thiserror::Error;
 
 use crate::{
@@ -18,17 +24,18 @@ use crate::{
 };
 
 use super::stack::UserStack;
-use crate::{ShimFS, ShimPlatform, Task};
+use crate::{ShimPlatform, Task};
 
 // An opened elf file
-struct ElfFile<'a, Platform: ShimPlatform, FS: ShimFS> {
-    task: &'a Task<Platform, FS>,
+struct ElfFile<'a, Platform: ShimPlatform> {
+    task: &'a Task<Platform>,
     fd: i32,
     load_high: bool,
+    reserve_runtime_trampoline: bool,
 }
 
-impl<'a, Platform: ShimPlatform, FS: ShimFS> ElfFile<'a, Platform, FS> {
-    fn new(task: &'a Task<Platform, FS>, path: impl litebox::path::Arg) -> Result<Self, Errno> {
+impl<'a, Platform: ShimPlatform> ElfFile<'a, Platform> {
+    fn new(task: &'a Task<Platform>, path: &str) -> Result<Self, Errno> {
         let fd = task
             .sys_open(path, OFlags::RDONLY, Mode::empty())?
             .reinterpret_as_signed();
@@ -36,19 +43,18 @@ impl<'a, Platform: ShimPlatform, FS: ShimFS> ElfFile<'a, Platform, FS> {
             task,
             fd,
             load_high: false,
+            reserve_runtime_trampoline: false,
         })
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Drop for ElfFile<'_, Platform, FS> {
+impl<Platform: ShimPlatform> Drop for ElfFile<'_, Platform> {
     fn drop(&mut self) {
         self.task.sys_close(self.fd).expect("failed to close fd");
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> litebox_common_linux::loader::ReadAt
-    for &'_ ElfFile<'_, Platform, FS>
-{
+impl<Platform: ShimPlatform> litebox_common_linux::loader::ReadAt for &'_ ElfFile<'_, Platform> {
     type Error = Errno;
 
     fn read_at(&mut self, mut offset: u64, mut buf: &mut [u8]) -> Result<(), Self::Error> {
@@ -74,39 +80,47 @@ impl<Platform: ShimPlatform, FS: ShimFS> litebox_common_linux::loader::ReadAt
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> litebox_common_linux::loader::MapMemory
-    for ElfFile<'_, Platform, FS>
-{
+impl<Platform: ShimPlatform> litebox_common_linux::loader::MapMemory for ElfFile<'_, Platform> {
     type Error = Errno;
 
     fn reserve(&mut self, len: usize, align: usize) -> Result<usize, Self::Error> {
-        // Allocate a mapping large enough that even if it's maximally misaligned we can
-        // still fit `len` bytes.
-        let mapping_len = len + (align.max(PAGE_SIZE) - PAGE_SIZE);
-        let hint = if self.load_high {
-            // Reserve the interpreter top-down by passing no hint: LiteBox's
-            // `get_unmmaped_area` then runs its top-down search and returns
-            // the highest free slot (see `litebox/src/mm/linux.rs`), which is
-            // where we want `ld.so` so the low ET_EXEC brk heap below stays
-            // uncapped. This needs no explicit `TASK_ADDR_MAX` arithmetic and
-            // no reserve-once bookkeeping, and it does not rely on any
-            // platform honoring an out-of-range hint.
-            0
+        // Allocate a mapping which should be large enough to fit `len` bytes.
+        // For an unpatched ELF, also include the runtime trampoline.
+        let mapping_len = len
+            .checked_add(align.max(PAGE_SIZE) - PAGE_SIZE)
+            .and_then(|len| {
+                len.checked_add(if self.reserve_runtime_trampoline {
+                    litebox_common_linux::vmem::DEFAULT_RESERVED_SPACE_SIZE
+                } else {
+                    0
+                })
+            })
+            .ok_or(Errno::ENOMEM)?;
+        let aligned_len = mapping_len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(Errno::ENOMEM)?;
+        let (address, flags) = if self.load_high {
+            // Reserve the interpreter top-down so that it does not cap the low main executable's
+            // upward-growing brk heap.
+            (None, CreatePagesFlags::TOP_DOWN)
         } else {
-            super::DEFAULT_LOW_ADDR
+            // Place the main PIE bottom-up, default to `super::DEFAULT_LOW_ADDR`,
+            // preserving the low executable and upward-growing brk layout.
+            (
+                Some(NonZeroAddress::new(super::DEFAULT_LOW_ADDR).expect("nonzero ELF base")),
+                CreatePagesFlags::empty(),
+            )
         };
-        let mapping_ptr = self
-            .task
-            .sys_mmap(
-                hint,
-                mapping_len,
-                litebox_common_linux::ProtFlags::PROT_NONE,
-                litebox_common_linux::MapFlags::MAP_ANONYMOUS
-                    | litebox_common_linux::MapFlags::MAP_PRIVATE,
-                -1,
-                0,
-            )?
-            .as_usize();
+        // SAFETY: The inaccessible mapping is only used as an ELF address-space reservation.
+        let mapping_ptr = unsafe {
+            self.task.global.mm.create_inaccessible_pages(
+                address,
+                NonZeroPageSize::new(aligned_len).expect("page-aligned ELF reservation"),
+                flags,
+                |_| Ok(0),
+            )
+        };
+        let mapping_ptr = mapping_ptr.map_err(Errno::from)?.as_usize();
 
         // See `compute_reserved_regions` for why the trim regions must be
         // computed in page units: `len` (an ELF's `max_vaddr - min_vaddr`
@@ -181,22 +195,19 @@ pub struct ElfLoadInfo {
 }
 
 /// Loader for ELF files
-pub(crate) struct ElfLoader<'a, Platform: ShimPlatform, FS: ShimFS> {
+pub(crate) struct ElfLoader<'a, Platform: ShimPlatform> {
     path: &'a str,
-    main: FileAndParsed<'a, Platform, FS>,
-    interp: Option<FileAndParsed<'a, Platform, FS>>,
+    main: FileAndParsed<'a, Platform>,
+    interp: Option<FileAndParsed<'a, Platform>>,
 }
 
-struct FileAndParsed<'a, Platform: ShimPlatform, FS: ShimFS> {
-    file: ElfFile<'a, Platform, FS>,
+struct FileAndParsed<'a, Platform: ShimPlatform> {
+    file: ElfFile<'a, Platform>,
     parsed: ElfParsedFile,
 }
 
-impl<'a, Platform: ShimPlatform, FS: ShimFS> FileAndParsed<'a, Platform, FS> {
-    fn new(
-        task: &'a Task<Platform, FS>,
-        path: impl litebox::path::Arg,
-    ) -> Result<Self, ElfLoaderError> {
+impl<'a, Platform: ShimPlatform> FileAndParsed<'a, Platform> {
+    fn new(task: &'a Task<Platform>, path: &str) -> Result<Self, ElfLoaderError> {
         let file = ElfFile::new(task, path).map_err(ElfLoaderError::OpenError)?;
         let mut parsed = litebox_common_linux::loader::ElfParsedFile::parse(&mut &file)
             .map_err(ElfLoaderError::ParseError)?;
@@ -230,25 +241,27 @@ impl<'a, Platform: ShimPlatform, FS: ShimFS> FileAndParsed<'a, Platform, FS> {
         // embedded trampoline, reserve space so that brk starts past the
         // runtime trampoline region.
         let reserve = if syscall_entry_point != 0 && !self.parsed.has_trampoline() {
-            Some(litebox::mm::linux::DEFAULT_RESERVED_SPACE_SIZE)
+            Some(litebox_common_linux::vmem::DEFAULT_RESERVED_SPACE_SIZE)
         } else {
             None
         };
+        self.file.reserve_runtime_trampoline = reserve.is_some();
         let result = self.parsed.load(&mut self.file, &mut &*platform, reserve);
         Ok(result?)
     }
 }
 
-impl<'a, Platform: ShimPlatform, FS: ShimFS> ElfLoader<'a, Platform, FS> {
+impl<'a, Platform: ShimPlatform> ElfLoader<'a, Platform> {
     /// Parses an ELF file from the given path.
-    pub fn new(task: &'a Task<Platform, FS>, path: &'a str) -> Result<Self, ElfLoaderError> {
+    pub fn new(task: &'a Task<Platform>, path: &'a str) -> Result<Self, ElfLoaderError> {
         // Parse the main ELF file.
         let main = FileAndParsed::new(task, path)?;
 
         // Parse the interpreter ELF file, if any.
         let interp = if let Some(interp_name) = main.parsed.interp(&mut &main.file)? {
             // e.g., /lib64/ld-linux-x86-64.so.2
-            let mut interp = FileAndParsed::new(task, interp_name)?;
+            let mut interp =
+                FileAndParsed::new(task, interp_name.to_str().map_err(|_| Errno::EINVAL)?)?;
             // Linux places the ET_EXEC interpreter high so brk can grow above
             // the fixed-address main image without hitting ld.so.
             interp.file.load_high = true;
@@ -279,7 +292,7 @@ impl<'a, Platform: ShimPlatform, FS: ShimFS> ElfLoader<'a, Platform, FS> {
             None
         };
 
-        global.pm.set_initial_brk(info.brk);
+        global.mm.set_initial_brk(info.brk);
         aux.insert(AuxKey::AT_PAGESZ, PAGE_SIZE);
         aux.insert(AuxKey::AT_PHDR, info.phdrs_addr);
         aux.insert(AuxKey::AT_PHENT, info.phent_size());
@@ -293,11 +306,11 @@ impl<'a, Platform: ShimPlatform, FS: ShimFS> ElfLoader<'a, Platform, FS> {
         };
 
         let sp = unsafe {
-            let length = litebox::mm::linux::NonZeroPageSize::new(super::DEFAULT_STACK_SIZE)
+            let length = litebox::mm::page::NonZeroPageSize::new(super::DEFAULT_STACK_SIZE)
                 .expect("DEFAULT_STACK_SIZE is not page-aligned");
             global
-                .pm
-                .create_stack_pages(None, length, CreatePagesFlags::empty())
+                .mm
+                .create_stack_pages(None, length, CreatePagesFlags::TOP_DOWN)
                 .map_err(ElfLoaderError::MappingError)?
         };
         let mut stack = UserStack::<Platform>::new(
@@ -352,7 +365,7 @@ impl From<ElfLoaderError> for litebox_common_linux::errno::Errno {
 mod tests {
     extern crate std;
 
-    use alloc::vec::Vec;
+    use alloc::{vec, vec::Vec};
 
     use crate::syscalls::tests::TestPlatform;
     use litebox::{
@@ -477,11 +490,7 @@ mod tests {
         buf
     }
 
-    fn write_file(
-        task: &Task<TestPlatform, crate::DefaultFS<TestPlatform>>,
-        path: &str,
-        data: &[u8],
-    ) {
+    fn write_file(task: &Task<TestPlatform>, path: &str, data: &[u8]) {
         let fd = task
             .sys_open(path, OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
             .expect("failed to create test ELF");
@@ -492,8 +501,81 @@ mod tests {
     }
 
     #[test]
-    fn et_exec_interpreter_loads_top_down_above_low_heap() {
+    fn initial_stack_is_placed_top_down() {
         let task = crate::syscalls::tests::init_platform(None);
+        let addr_max = <TestPlatform as PageManagementProvider<{ PAGE_SIZE }>>::TASK_ADDR_MAX;
+        write_file(&task, "/pie", &minimal_elf(ET_DYN, None));
+
+        let mut elf_loader = ElfLoader::new(&task, "/pie").expect("loader should parse test ELF");
+        let load_info = elf_loader
+            .load(
+                vec![CString::new("/pie").unwrap()],
+                Vec::new(),
+                task.init_auxv(),
+            )
+            .expect("loader should initialize the process stack");
+
+        assert!(
+            load_info.user_stack_top >= addr_max / 2,
+            "initial stack ended at {:#x}, below the top-down address range (>= {:#x})",
+            load_info.user_stack_top,
+            addr_max / 2,
+        );
+    }
+
+    #[test]
+    fn elf_placement_keeps_main_low_and_interpreter_high() {
+        let task = crate::syscalls::tests::init_platform(None);
+        let addr_max = <TestPlatform as PageManagementProvider<{ PAGE_SIZE }>>::TASK_ADDR_MAX;
+
+        // Occupy the preferred address and verify that fallback placement remains low.
+        let hint = crate::loader::DEFAULT_LOW_ADDR;
+        let occupied = task
+            .sys_mmap(
+                hint,
+                PAGE_SIZE,
+                litebox_common_linux::ProtFlags::PROT_NONE,
+                MapFlags::MAP_ANONYMOUS | MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+            .expect("the low ELF hint must be available for this test");
+        write_file(&task, "/pie", &minimal_elf(ET_DYN, None));
+        let mut pie = ElfFile::new(&task, "/pie").expect("test PIE should open");
+        let reserved =
+            litebox_common_linux::loader::MapMemory::reserve(&mut pie, PAGE_SIZE, PAGE_SIZE)
+                .expect("PIE reservation should retry in the low address space");
+        assert!(reserved < addr_max / 2);
+        task.sys_munmap(UserPtrMut::from_usize(reserved), PAGE_SIZE)
+            .expect("failed to release test PIE reservation");
+        task.sys_munmap(occupied, PAGE_SIZE)
+            .expect("failed to release occupied hint");
+
+        // Runtime-trampoline space participates in the gap search.
+        let trampoline_blocker = task
+            .sys_mmap(
+                hint + PAGE_SIZE,
+                PAGE_SIZE,
+                litebox_common_linux::ProtFlags::PROT_NONE,
+                MapFlags::MAP_ANONYMOUS | MapFlags::MAP_PRIVATE | MapFlags::MAP_FIXED_NOREPLACE,
+                -1,
+                0,
+            )
+            .expect("failed to block the runtime-trampoline region");
+        pie.reserve_runtime_trampoline = true;
+        let reserved =
+            litebox_common_linux::loader::MapMemory::reserve(&mut pie, PAGE_SIZE, PAGE_SIZE)
+                .expect("PIE reservation should include runtime-trampoline space");
+        assert!(reserved < addr_max / 2);
+        assert_ne!(
+            reserved, hint,
+            "trampoline space must force rejection of the hint"
+        );
+        task.sys_munmap(UserPtrMut::from_usize(reserved), PAGE_SIZE)
+            .expect("failed to release trampoline-aware reservation");
+        task.sys_munmap(trampoline_blocker, PAGE_SIZE)
+            .expect("failed to release trampoline blocker");
+
         write_file(&task, "/main", &minimal_elf(ET_EXEC, Some(INTERP_PATH)));
         write_file(&task, "/ld.so", &minimal_elf(ET_DYN, None));
 
@@ -518,7 +600,6 @@ mod tests {
         // and push that gap below the very top slot (see `mm/linux.rs`). Assert
         // the invariant that matters — placement in the high half of the
         // address space, far above the low-heap region — not one exact slot.
-        let addr_max = <TestPlatform as PageManagementProvider<{ PAGE_SIZE }>>::TASK_ADDR_MAX;
         assert!(
             interp.base_addr >= addr_max / 2,
             "ET_EXEC interpreter loaded at {:#x}, near the low-heap region {:#x} rather than top-down high (>= {:#x})",

@@ -3,18 +3,16 @@
 
 //! Process/thread related syscalls.
 
-use crate::{ShimFS, ShimPlatform, Task, UserPtr, UserPtrMut};
+use crate::{ShimPlatform, Task, UserPtr, UserPtrMut};
 use alloc::boxed::Box;
 use alloc::collections::btree_map::BTreeMap;
 use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::cell::Cell;
 use core::mem::offset_of;
-use core::ops::Range;
 use core::sync::atomic::{AtomicBool, Ordering};
 use core::time::Duration;
 use litebox::event::wait::WaitError;
-use litebox::mm::linux::VmFlags;
 use litebox::platform::TimerHandle;
 use litebox::platform::{ArchSpecificRegister, RawMutex as _};
 use litebox::platform::{Instant as _, SystemTime as _, TimeProvider};
@@ -250,7 +248,7 @@ impl<Platform: ShimPlatform> Process<Platform> {
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     /// Updates the process exit status for a thread exit.
     fn exit_thread(&self, code: i8) {
         let mut inner = self.thread.process.inner.lock();
@@ -342,7 +340,7 @@ pub(crate) struct Credentials {
     pub egid: u32,
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn process(&self) -> &Arc<Process<Platform>> {
         &self.thread.process
     }
@@ -458,7 +456,7 @@ fn wake_robust_list<Platform: ShimPlatform>(
             .map(|e| fetch_robust_entry(UserPtr::from_usize(e.next)));
         if entry.as_usize() != pending.as_usize() {
             handle_futex_death(
-                UserPtr::from_usize(entry.as_usize() + futex_offset),
+                UserPtr::from_usize(entry.as_usize().wrapping_add(futex_offset)),
                 pi,
                 false,
             )?;
@@ -474,7 +472,7 @@ fn wake_robust_list<Platform: ShimPlatform>(
 
     if pending.as_usize() != 0 {
         let _ = handle_futex_death(
-            UserPtr::from_usize(pending.as_usize() + futex_offset),
+            UserPtr::from_usize(pending.as_usize().wrapping_add(futex_offset)),
             ppi,
             true,
         );
@@ -482,11 +480,9 @@ fn wake_robust_list<Platform: ShimPlatform>(
     Ok(())
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     /// Called when the task is exiting.
     pub(crate) fn prepare_for_exit(&mut self) {
-        self.thread.detach_from_process();
-
         if let Some(clear_child_tid) = self.thread.clear_child_tid.take() {
             // Clear the child TID if requested
             // TODO: if we are the last thread, we don't need to clear it
@@ -502,6 +498,14 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         if let Some(robust_list) = self.thread.robust_list.take() {
             let _ = wake_robust_list::<Platform>(robust_list);
         }
+
+        // This must run last, after all of this task's remaining accesses to
+        // guest memory have completed. Otherwise, because this decrements the
+        // `nr_threads` counter, other tasks may assume that the memory of this
+        // task isn't referenced any more, and therefore can be de-allocated and
+        // re-used (e.g., for an `exec`d process). See
+        // https://github.com/microsoft/litebox/pull/1155.
+        self.thread.detach_from_process();
     }
 
     pub(crate) fn sys_exit(&self, status: i32) {
@@ -523,12 +527,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 #[cfg(target_arch = "x86_64")]
 type ThreadLocalDescriptor = UserPtrMut<u8>;
 
-struct NewThreadArgs<Platform: ShimPlatform, FS: ShimFS> {
+struct NewThreadArgs<Platform: ShimPlatform> {
     /// Task struct that maintains all per-thread data
-    task: Task<Platform, FS>,
+    task: Task<Platform>,
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> litebox::shim::InitThread for NewThreadArgs<Platform, FS> {
+impl<Platform: ShimPlatform> litebox::shim::InitThread for NewThreadArgs<Platform> {
     type ExecutionContext = litebox_common_linux::PtRegs;
 
     fn init(
@@ -544,7 +548,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> litebox::shim::InitThread for NewThread
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     pub(crate) fn sys_clone(
         &self,
         ctx: &litebox_common_linux::PtRegs,
@@ -639,12 +643,33 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             return Err(Errno::EINVAL);
         }
 
+        if (stack == 0 && stack_size != 0) || (stack != 0 && clone3 && stack_size == 0) {
+            return Err(Errno::EINVAL);
+        }
+
+        let sp = if stack == 0 {
+            None
+        } else if clone3 {
+            // Like Linux's `clone3_stack_valid`, require the whole stack to be user-addressable.
+            let stack = usize::try_from(stack).map_err(|_| Errno::EINVAL)?;
+            let size = usize::try_from(stack_size).map_err(|_| Errno::EINVAL)?;
+            Some(
+                stack
+                    .checked_add(size)
+                    .filter(|&end| end <= Platform::TASK_ADDR_MAX)
+                    .ok_or(Errno::EINVAL)?,
+            )
+        } else {
+            // Legacy `clone` already passes the stack top.
+            Some(stack.trunc())
+        };
+
         let tls = if flags.contains(CloneFlags::SETTLS) {
             let addr = tls.trunc();
             #[cfg(target_arch = "x86_64")]
             {
                 // Validate the user-controlled TLS base before spawning the thread.
-                if !litebox_common_linux::arch::is_valid_user_fs_base(addr) {
+                if !litebox::arch::x86_64::is_valid_user_fs_base(addr) {
                     return Err(Errno::EPERM);
                 }
             }
@@ -686,16 +711,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         if let Some(parent_tid_ptr) = set_parent_tid {
             let _ = parent_tid_ptr.write_at_offset::<Platform>(0, child_tid);
         }
-
-        if (stack == 0 && stack_size != 0) || (stack != 0 && clone3 && stack_size == 0) {
-            return Err(Errno::EINVAL);
-        }
-        let sp = if stack != 0 {
-            let stack: usize = stack.trunc();
-            Some(stack.wrapping_add(stack_size.trunc()))
-        } else {
-            None
-        };
 
         let thread = self.thread.new_thread(child_tid).ok_or(Errno::EBUSY)?;
         thread.init_state.set(ThreadInitState::NewThread {
@@ -787,7 +802,7 @@ impl<Platform: ShimPlatform> ResourceLimits<Platform> {
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     /// Get resource limits, and optionally set new limits.
     pub(crate) fn do_prlimit(
         &self,
@@ -820,8 +835,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             }
             match resource {
                 litebox_common_linux::RlimitResource::NOFILE => {
-                    let new_max_fd = new_limit.rlim_cur.saturating_sub(1);
-                    self.files.borrow().set_max_fd(new_max_fd);
+                    self.files.borrow().set_max_fd(new_limit.rlim_cur);
                 }
                 _ => unimplemented!("Unsupported resource for set_rlimit: {:?}", resource),
             }
@@ -1248,15 +1262,12 @@ pub(crate) struct CpuSet {
 }
 
 impl CpuSet {
-    pub(crate) fn len(&self) -> usize {
-        self.bits.len()
-    }
     pub(crate) fn as_bytes(&self) -> &[u8] {
         self.bits.as_raw_slice()
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `sched_getaffinity`.
     ///
     /// Note this is a dummy implementation that always returns the same CPU set
@@ -1267,7 +1278,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `futex`
     pub(crate) fn sys_futex(&self, arg: litebox_common_linux::FutexArgs) -> Result<usize, Errno> {
         /// Note our mutex implementation assumes futexes are private as we don't support shared memory yet.
@@ -1376,7 +1387,7 @@ fn parse_shebang(buf: &[u8]) -> Option<(&str, Option<&str>)> {
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     /// Resolve shebang (`#!`) chains for the given path and argv if the file starts with a shebang line.
     /// Otherwise, returns the original path and argv.
     pub(crate) fn resolve_shebang(
@@ -1387,7 +1398,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         for _ in 0..SHEBANG_MAX_RECURSION {
             let full_path = self.resolve_path(&path)?;
             let file = self.do_open(
-                full_path,
+                &full_path,
                 litebox::fs::OFlags::RDONLY,
                 litebox::fs::Mode::empty(),
             )?;
@@ -1504,10 +1515,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
         self.signals.reset_for_exec();
 
-        // Don't release reserved mappings.
-        let release = |_r: Range<usize>, vm: VmFlags| !vm.is_empty();
-        unsafe { self.global.pm.release_memory(release) }
-            .expect("failed to release memory mappings");
+        unsafe { self.global.mm.release_memory() };
 
         self.global
             .platform
@@ -1525,7 +1533,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     /// to start executing it.
     pub(crate) fn load_program(
         &self,
-        mut loader: crate::loader::elf::ElfLoader<'_, Platform, FS>,
+        mut loader: crate::loader::elf::ElfLoader<'_, Platform>,
         argv: Vec<alloc::ffi::CString>,
         envp: Vec<alloc::ffi::CString>,
     ) -> Result<(), crate::loader::elf::ElfLoaderError> {

@@ -15,21 +15,19 @@ use litebox::{
         polling::{Pollee, TryOpError},
         wait::{WaitContext, WaitError, Waker},
     },
-    fd::{FdEnabledSubsystem, FdEnabledSubsystemEntry, TypedFd},
+    fd::{EntryStableKey, FdEnabledSubsystem, FdEnabledSubsystemEntry, TypedFd, WeakEntryHandle},
     utils::ReinterpretUnsignedExt,
 };
 use litebox_common_linux::{EpollEvent, EpollOp, errno::Errno};
 
 use super::file::FilesState;
-use crate::{GlobalState, ShimFS, ShimPlatform};
+use crate::{GlobalState, LinuxFS, ShimPlatform};
 
-pub(crate) struct EpollSubsystem<Platform: ShimPlatform, FS: ShimFS>(
-    core::marker::PhantomData<(Platform, FS)>,
-);
-impl<Platform: ShimPlatform, FS: ShimFS> FdEnabledSubsystem for EpollSubsystem<Platform, FS> {
-    type Entry = EpollFile<Platform, FS>;
+pub(crate) struct EpollSubsystem<Platform: ShimPlatform>(core::marker::PhantomData<Platform>);
+impl<Platform: ShimPlatform> FdEnabledSubsystem for EpollSubsystem<Platform> {
+    type Entry = EpollFile<Platform>;
 }
-impl<Platform: ShimPlatform, FS: ShimFS> FdEnabledSubsystemEntry for EpollFile<Platform, FS> {}
+impl<Platform: ShimPlatform> FdEnabledSubsystemEntry for EpollFile<Platform> {}
 
 bitflags::bitflags! {
     /// Linux's epoll flags.
@@ -42,19 +40,19 @@ bitflags::bitflags! {
     }
 }
 
-pub(crate) enum EpollDescriptor<Platform: ShimPlatform, FS: ShimFS> {
+pub(crate) enum EpollDescriptor<Platform: ShimPlatform> {
     Eventfd(Arc<TypedFd<super::eventfd::EventfdSubsystem<Platform>>>),
-    Epoll(Arc<TypedFd<super::epoll::EpollSubsystem<Platform, FS>>>),
-    File(Arc<crate::FileFd<FS>>),
+    Epoll(Arc<TypedFd<super::epoll::EpollSubsystem<Platform>>>),
+    File(Arc<crate::FileFd<Platform>>),
     Socket(Arc<super::net::SocketFd<Platform>>),
     Pipe(Arc<litebox::pipes::PipeFd<Platform>>),
-    Unix(Arc<TypedFd<crate::syscalls::unix::UnixSocketSubsystem<Platform, FS>>>),
+    Unix(Arc<TypedFd<crate::syscalls::unix::UnixSocketSubsystem<Platform>>>),
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> EpollDescriptor<Platform, FS> {
-    pub fn try_from(files: &FilesState<Platform, FS>, raw_fd: usize) -> Result<Self, Errno> {
+impl<Platform: ShimPlatform> EpollDescriptor<Platform> {
+    pub fn try_from(files: &FilesState<Platform>, raw_fd: usize) -> Result<Self, Errno> {
         let rds = files.raw_descriptor_store.read();
-        if let Ok(fd) = rds.fd_from_raw_integer::<FS>(raw_fd) {
+        if let Ok(fd) = rds.fd_from_raw_integer::<LinuxFS<Platform>>(raw_fd) {
             return Ok(EpollDescriptor::File(fd));
         }
         if let Ok(fd) = rds.fd_from_raw_integer::<crate::Network<Platform>>(raw_fd) {
@@ -68,57 +66,76 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollDescriptor<Platform, FS> {
         {
             return Ok(EpollDescriptor::Eventfd(fd));
         }
-        if let Ok(fd) = rds.fd_from_raw_integer::<EpollSubsystem<Platform, FS>>(raw_fd) {
+        if let Ok(fd) = rds.fd_from_raw_integer::<EpollSubsystem<Platform>>(raw_fd) {
             return Ok(EpollDescriptor::Epoll(fd));
         }
         if let Ok(fd) =
-            rds.fd_from_raw_integer::<super::unix::UnixSocketSubsystem<Platform, FS>>(raw_fd)
+            rds.fd_from_raw_integer::<super::unix::UnixSocketSubsystem<Platform>>(raw_fd)
         {
             return Ok(EpollDescriptor::Unix(fd));
         }
         Err(Errno::EBADF)
     }
-}
 
-enum DescriptorRef<Platform: ShimPlatform, FS: ShimFS> {
-    Eventfd(Weak<TypedFd<super::eventfd::EventfdSubsystem<Platform>>>),
-    Epoll(Weak<TypedFd<super::epoll::EpollSubsystem<Platform, FS>>>),
-    File(Weak<crate::FileFd<FS>>),
-    Socket(Weak<super::net::SocketFd<Platform>>),
-    Pipe(Weak<litebox::pipes::PipeFd<Platform>>),
-    Unix(Weak<TypedFd<crate::syscalls::unix::UnixSocketSubsystem<Platform, FS>>>),
-}
-
-impl<Platform: ShimPlatform, FS: ShimFS> DescriptorRef<Platform, FS> {
-    fn from(value: &EpollDescriptor<Platform, FS>) -> Self {
-        match value {
-            EpollDescriptor::Eventfd(file) => Self::Eventfd(Arc::downgrade(file)),
-            EpollDescriptor::Epoll(file) => Self::Epoll(Arc::downgrade(file)),
-            EpollDescriptor::File(file) => Self::File(Arc::downgrade(file)),
-            EpollDescriptor::Socket(socket) => Self::Socket(Arc::downgrade(socket)),
-            EpollDescriptor::Pipe(pipe) => Self::Pipe(Arc::downgrade(pipe)),
-            EpollDescriptor::Unix(unix) => Self::Unix(Arc::downgrade(unix)),
-        }
-    }
-
-    fn upgrade(&self) -> Option<EpollDescriptor<Platform, FS>> {
-        match self {
-            DescriptorRef::Eventfd(eventfd) => eventfd.upgrade().map(EpollDescriptor::Eventfd),
-            DescriptorRef::Epoll(epoll) => epoll.upgrade().map(EpollDescriptor::Epoll),
-            DescriptorRef::File(file) => file.upgrade().map(EpollDescriptor::File),
-            DescriptorRef::Socket(socket) => socket.upgrade().map(EpollDescriptor::Socket),
-            DescriptorRef::Pipe(pipe) => pipe.upgrade().map(EpollDescriptor::Pipe),
-            DescriptorRef::Unix(unix) => unix.upgrade().map(EpollDescriptor::Unix),
-        }
-    }
-}
-
-impl<Platform: ShimPlatform, FS: ShimFS> EpollDescriptor<Platform, FS> {
     /// Returns the interesting events now and monitors their occurrence in the future if the
     /// observer is provided.
     fn poll(
         &self,
-        global: &GlobalState<Platform, FS>,
+        global: &GlobalState<Platform>,
+        mask: Events,
+        observer: Option<Weak<dyn Observer<Events>>>,
+    ) -> Option<Events> {
+        DescriptorRef::new(global, self)?.poll(global, mask, observer)
+    }
+}
+
+/// A weak reference to an epoll target's open file description.
+///
+/// Like Linux, this keeps an epoll interest alive for as long as any descriptor referring to the
+/// open file description remains open, even if the descriptor it was registered with is closed.
+enum DescriptorRef<Platform: ShimPlatform> {
+    Eventfd(WeakEntryHandle<Platform, super::eventfd::EventfdSubsystem<Platform>>),
+    Epoll(WeakEntryHandle<Platform, super::epoll::EpollSubsystem<Platform>>),
+    File(WeakEntryHandle<Platform, LinuxFS<Platform>>),
+    Socket(WeakEntryHandle<Platform, crate::Network<Platform>>),
+    Pipe(WeakEntryHandle<Platform, litebox::pipes::Pipes<Platform>>),
+    Unix(WeakEntryHandle<Platform, crate::syscalls::unix::UnixSocketSubsystem<Platform>>),
+}
+
+impl<Platform: ShimPlatform> DescriptorRef<Platform> {
+    /// Returns a reference to `desc`'s open file description, or `None` if `desc` is closed.
+    fn new(global: &GlobalState<Platform>, desc: &EpollDescriptor<Platform>) -> Option<Self> {
+        let dt = global.litebox.descriptor_table();
+        let desc = match desc {
+            EpollDescriptor::Eventfd(fd) => Self::Eventfd(dt.entry_handle(fd)?.downgrade()),
+            EpollDescriptor::Epoll(fd) => Self::Epoll(dt.entry_handle(fd)?.downgrade()),
+            EpollDescriptor::File(fd) => Self::File(dt.entry_handle(fd)?.downgrade()),
+            EpollDescriptor::Socket(fd) => Self::Socket(dt.entry_handle(fd)?.downgrade()),
+            EpollDescriptor::Pipe(fd) => Self::Pipe(dt.entry_handle(fd)?.downgrade()),
+            EpollDescriptor::Unix(fd) => Self::Unix(dt.entry_handle(fd)?.downgrade()),
+        };
+        Some(desc)
+    }
+
+    /// A stable identity for the open file description.
+    fn stable_key(&self) -> EntryStableKey {
+        match self {
+            DescriptorRef::Eventfd(weak) => weak.stable_key(),
+            DescriptorRef::Epoll(weak) => weak.stable_key(),
+            DescriptorRef::File(weak) => weak.stable_key(),
+            DescriptorRef::Socket(weak) => weak.stable_key(),
+            DescriptorRef::Pipe(weak) => weak.stable_key(),
+            DescriptorRef::Unix(weak) => weak.stable_key(),
+        }
+    }
+
+    /// Returns the interesting events now and monitors their occurrence in the future if the
+    /// observer is provided.
+    ///
+    /// Returns `None` if the open file description has been closed.
+    fn poll(
+        &self,
+        global: &GlobalState<Platform>,
         mask: Events,
         observer: Option<Weak<dyn Observer<Events>>>,
     ) -> Option<Events> {
@@ -128,57 +145,62 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollDescriptor<Platform, FS> {
             }
             iop.check_io_events() & (mask | Events::ALWAYS_POLLED)
         };
+        // Like in-flight operations, polling releases the table lock before using (and dropping)
+        // its entry handle, so it never finalizes an entry under the lock. Sockets are the
+        // exception: `Network`'s close paths count references to socket entries, so a socket's
+        // handle is dropped while the table is still held and is never observed by them.
         match self {
-            EpollDescriptor::Eventfd(fd) => {
-                let handle = global.litebox.descriptor_table().entry_handle(fd)?;
+            DescriptorRef::Eventfd(weak) => {
+                let handle = global.litebox.descriptor_table().upgrade(weak)?;
                 Some(handle.with_entry(|entry| poll(entry)))
             }
-            EpollDescriptor::Epoll(_file) => unimplemented!(),
-            EpollDescriptor::File(file) => {
+            DescriptorRef::Epoll(_weak) => unimplemented!(),
+            DescriptorRef::File(weak) => {
                 // TODO: File polling returns dummy events for now, but distinguish stdio enough for REPLs.
-                let events = match global
-                    .litebox
-                    .descriptor_table()
-                    .with_metadata(file, |stream: &litebox::platform::StdioStream| *stream)
+                let handle = global.litebox.descriptor_table().upgrade(weak)?;
+                let events = match handle
+                    .with_entry_metadata(|stream: &litebox::platform::StdioStream| *stream)
                 {
-                    Ok(litebox::platform::StdioStream::Stdin) => Events::IN,
-                    Ok(
+                    Some(litebox::platform::StdioStream::Stdin) => Events::IN,
+                    Some(
                         litebox::platform::StdioStream::Stdout
                         | litebox::platform::StdioStream::Stderr,
                     )
-                    | Err(_) => Events::OUT,
+                    | None => Events::OUT,
                 };
                 Some(events & mask)
             }
-            EpollDescriptor::Socket(fd) => {
-                let proxy = match global.get_proxy(fd) {
-                    Ok(p) => p,
-                    Err(e) => {
-                        log_unsupported!("epoll poll with socket fd: {:?}", e);
-                        return None;
-                    }
-                };
+            DescriptorRef::Socket(weak) => {
+                let dt = global.litebox.descriptor_table();
+                let proxy = dt
+                    .upgrade(weak)?
+                    .with_entry_metadata(|super::net::SocketProxy::<Platform>(proxy)| proxy.clone())
+                    .expect("all sockets have a SocketProxy when created");
+                drop(dt);
                 Some(poll(&proxy))
             }
-            EpollDescriptor::Pipe(fd) => global.with_linux_pipe_iopollable(fd, poll).ok(),
-            EpollDescriptor::Unix(fd) => {
-                let handle = global.litebox.descriptor_table().entry_handle(fd)?;
+            DescriptorRef::Pipe(weak) => {
+                let handle = global.litebox.descriptor_table().upgrade(weak)?;
+                Some(handle.with_entry(|entry| poll(entry)))
+            }
+            DescriptorRef::Unix(weak) => {
+                let handle = global.litebox.descriptor_table().upgrade(weak)?;
                 Some(handle.with_entry(|entry| poll(entry)))
             }
         }
     }
 }
 
-pub(crate) struct EpollFile<Platform: ShimPlatform, FS: ShimFS> {
+pub(crate) struct EpollFile<Platform: ShimPlatform> {
     interests: litebox::sync::Mutex<
         Platform,
-        BTreeMap<EpollEntryKey, alloc::sync::Arc<EpollEntry<Platform, FS>>>,
+        BTreeMap<EpollEntryKey, alloc::sync::Arc<EpollEntry<Platform>>>,
     >,
-    ready: Arc<ReadySet<Platform, FS>>,
+    ready: Arc<ReadySet<Platform>>,
     status: core::sync::atomic::AtomicU32,
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> EpollFile<Platform, FS> {
+impl<Platform: ShimPlatform> EpollFile<Platform> {
     pub(crate) fn new() -> Self {
         EpollFile {
             interests: litebox::sync::Mutex::new(BTreeMap::new()),
@@ -189,7 +211,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollFile<Platform, FS> {
 
     pub(crate) fn wait(
         &self,
-        global: &GlobalState<Platform, FS>,
+        global: &GlobalState<Platform>,
         cx: &WaitContext<'_, Platform>,
         maxevents: usize,
     ) -> Result<Vec<EpollEvent>, WaitError> {
@@ -209,10 +231,10 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollFile<Platform, FS> {
 
     pub(crate) fn epoll_ctl(
         &self,
-        global: &GlobalState<Platform, FS>,
+        global: &GlobalState<Platform>,
         op: EpollOp,
         fd: u32,
-        file: &EpollDescriptor<Platform, FS>,
+        file: &EpollDescriptor<Platform>,
         event: Option<EpollEvent>,
     ) -> Result<(), Errno> {
         match op {
@@ -222,10 +244,10 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollFile<Platform, FS> {
                 Err(Errno::EINVAL)
             }
             EpollOp::EpollCtlDel => {
-                let mut interests = self.interests.lock();
-                let _ = interests
-                    .remove(&EpollEntryKey::new(fd, file))
-                    .ok_or(Errno::ENOENT)?;
+                // Holding `desc` until the removal keeps its key from being reused meanwhile.
+                let desc = DescriptorRef::new(global, file).ok_or(Errno::EBADF)?;
+                let key = EpollEntryKey(fd, desc.stable_key());
+                let _ = self.interests.lock().remove(&key).ok_or(Errno::ENOENT)?;
                 Ok(())
             }
         }
@@ -233,30 +255,31 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollFile<Platform, FS> {
 
     fn add_interest(
         &self,
-        global: &GlobalState<Platform, FS>,
+        global: &GlobalState<Platform>,
         fd: u32,
-        file: &EpollDescriptor<Platform, FS>,
+        file: &EpollDescriptor<Platform>,
         event: EpollEvent,
     ) -> Result<(), Errno> {
+        let desc = DescriptorRef::new(global, file).ok_or(Errno::EBADF)?;
+        let key = EpollEntryKey(fd, desc.stable_key());
         let mut interests = self.interests.lock();
-        let key = EpollEntryKey::new(fd, file);
-        if let Some(entry) = interests.get(&key)
-            && entry.desc.upgrade().is_some()
-        {
+        // Interests are not removed when their open file description is closed, but such stale
+        // interests never match `key`: each interest's weak reference keeps the key of its open
+        // file description from being reused.
+        if interests.contains_key(&key) {
             return Err(Errno::EEXIST);
         }
-        // we may have stale entry because we don't remove it immediately after the file is closed;
-        // `insert` below will replace it with a new entry.
 
         let mask = Events::from_bits_truncate(event.events);
         let entry = EpollEntry::new(
-            DescriptorRef::from(file),
+            desc,
             mask,
             EpollFlags::from_bits_truncate(event.events),
             event.data,
             self.ready.clone(),
         );
-        let events = file
+        let events = entry
+            .desc
             .poll(global, mask, Some(entry.weak_self.clone() as _))
             .ok_or(Errno::EBADF)?;
         // Add the new entry to the ready list if the file is ready
@@ -270,9 +293,9 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollFile<Platform, FS> {
     #[expect(dead_code, reason = "currently unused, but might want to use soon")]
     fn mod_interest(
         &self,
-        global: &GlobalState<Platform, FS>,
+        global: &GlobalState<Platform>,
         fd: u32,
-        file: &EpollDescriptor<Platform, FS>,
+        file: &EpollDescriptor<Platform>,
         event: EpollEvent,
     ) -> Result<(), Errno> {
         // EPOLLEXCLUSIVE is not allowed for a EPOLL_CTL_MOD operation
@@ -281,14 +304,10 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollFile<Platform, FS> {
             return Err(Errno::EINVAL);
         }
 
+        let desc = DescriptorRef::new(global, file).ok_or(Errno::EBADF)?;
+        let key = EpollEntryKey(fd, desc.stable_key());
         let mut interests = self.interests.lock();
-        let key = EpollEntryKey::new(fd, file);
         let entry = interests.get(&key).ok_or(Errno::ENOENT)?;
-        if entry.desc.upgrade().is_none() {
-            // The file descriptor is closed, remove the entry
-            interests.remove(&key);
-            return Err(Errno::ENOENT);
-        }
 
         let mut inner = entry.inner.lock();
         if inner.flags.contains(EpollFlags::EXCLUSIVE) {
@@ -326,29 +345,15 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollFile<Platform, FS> {
     super::common_functions_for_file_status!();
 }
 
+/// Identifies an interest by the fd it was registered as and its open file description, like
+/// Linux's `(fd, struct file)` key.
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
-struct EpollEntryKey(u32, usize);
-impl EpollEntryKey {
-    fn new<Platform: ShimPlatform, FS: ShimFS>(
-        fd: u32,
-        desc: &EpollDescriptor<Platform, FS>,
-    ) -> Self {
-        let ptr = match desc {
-            EpollDescriptor::Eventfd(file) => Arc::as_ptr(file).addr(),
-            EpollDescriptor::Epoll(file) => Arc::as_ptr(file).addr(),
-            EpollDescriptor::File(file) => Arc::as_ptr(file).addr(),
-            EpollDescriptor::Socket(socket_fd) => Arc::as_ptr(socket_fd).addr(),
-            EpollDescriptor::Pipe(pipe_fd) => Arc::as_ptr(pipe_fd).addr(),
-            EpollDescriptor::Unix(unix) => Arc::as_ptr(unix).addr(),
-        };
-        Self(fd, ptr)
-    }
-}
+struct EpollEntryKey(u32, EntryStableKey);
 
-struct EpollEntry<Platform: ShimPlatform, FS: ShimFS> {
-    desc: DescriptorRef<Platform, FS>,
+struct EpollEntry<Platform: ShimPlatform> {
+    desc: DescriptorRef<Platform>,
     inner: litebox::sync::Mutex<Platform, EpollEntryInner>,
-    ready: Arc<ReadySet<Platform, FS>>,
+    ready: Arc<ReadySet<Platform>>,
     is_ready: AtomicBool,
     is_enabled: AtomicBool,
     weak_self: Weak<Self>,
@@ -360,13 +365,13 @@ struct EpollEntryInner {
     data: u64,
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> EpollEntry<Platform, FS> {
+impl<Platform: ShimPlatform> EpollEntry<Platform> {
     fn new(
-        desc: DescriptorRef<Platform, FS>,
+        desc: DescriptorRef<Platform>,
         mask: Events,
         flags: EpollFlags,
         data: u64,
-        ready: Arc<ReadySet<Platform, FS>>,
+        ready: Arc<ReadySet<Platform>>,
     ) -> Arc<Self> {
         Arc::new_cyclic(|weak_self| EpollEntry {
             desc,
@@ -378,8 +383,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollEntry<Platform, FS> {
         })
     }
 
-    fn poll(&self, global: &GlobalState<Platform, FS>) -> Option<(Option<EpollEvent>, bool)> {
-        let file = self.desc.upgrade()?;
+    fn poll(&self, global: &GlobalState<Platform>) -> Option<(Option<EpollEvent>, bool)> {
         let inner = self.inner.lock();
 
         if !self.is_enabled.load(core::sync::atomic::Ordering::Relaxed) {
@@ -387,7 +391,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollEntry<Platform, FS> {
             return None;
         }
 
-        let events = file.poll(global, inner.mask, None)?;
+        let events = self.desc.poll(global, inner.mask, None)?;
         if events.is_empty() {
             Some((None, false))
         } else {
@@ -413,18 +417,18 @@ impl<Platform: ShimPlatform, FS: ShimFS> EpollEntry<Platform, FS> {
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Observer<Events> for EpollEntry<Platform, FS> {
+impl<Platform: ShimPlatform> Observer<Events> for EpollEntry<Platform> {
     fn on_events(&self, _events: &Events) {
         self.ready.push(self);
     }
 }
 
-struct ReadySet<Platform: ShimPlatform, FS: ShimFS> {
-    entries: litebox::sync::Mutex<Platform, VecDeque<alloc::sync::Weak<EpollEntry<Platform, FS>>>>,
+struct ReadySet<Platform: ShimPlatform> {
+    entries: litebox::sync::Mutex<Platform, VecDeque<alloc::sync::Weak<EpollEntry<Platform>>>>,
     pollee: Pollee<Platform>,
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> ReadySet<Platform, FS> {
+impl<Platform: ShimPlatform> ReadySet<Platform> {
     fn new() -> Self {
         Self {
             entries: litebox::sync::Mutex::new(VecDeque::new()),
@@ -432,7 +436,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> ReadySet<Platform, FS> {
         }
     }
 
-    fn push(&self, entry: &EpollEntry<Platform, FS>) {
+    fn push(&self, entry: &EpollEntry<Platform>) {
         if !entry.is_enabled.load(core::sync::atomic::Ordering::Relaxed) {
             // the entry is disabled
             return;
@@ -451,7 +455,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> ReadySet<Platform, FS> {
 
     fn pop_multiple(
         &self,
-        global: &GlobalState<Platform, FS>,
+        global: &GlobalState<Platform>,
         maxevents: usize,
         events: &mut Vec<EpollEvent>,
     ) {
@@ -524,10 +528,10 @@ impl<Platform: ShimPlatform> Clone for PollEntryObserver<Platform> {
 
 impl<Platform: ShimPlatform> PollSet<Platform> {
     /// Returns a new empty `PollSet` with the given interest capacity.
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            entries: Vec::with_capacity(capacity),
-        }
+    pub fn with_capacity(capacity: usize) -> Option<Self> {
+        let mut entries = Vec::new();
+        entries.try_reserve_exact(capacity).ok()?;
+        Some(Self { entries })
     }
 
     /// Adds an fd to the poll set with the given event mask.
@@ -542,10 +546,10 @@ impl<Platform: ShimPlatform> PollSet<Platform> {
         });
     }
 
-    fn scan_once<FS: ShimFS>(
+    fn scan_once(
         &mut self,
-        global: &GlobalState<Platform, FS>,
-        files: &FilesState<Platform, FS>,
+        global: &GlobalState<Platform>,
+        files: &FilesState<Platform>,
         waker: Option<&Waker<Platform>>,
     ) -> bool {
         let mut is_ready = false;
@@ -587,20 +591,16 @@ impl<Platform: ShimPlatform> PollSet<Platform> {
     }
 
     /// Scans the poll set for ready fds once.
-    pub fn scan<FS: ShimFS>(
-        &mut self,
-        global: &GlobalState<Platform, FS>,
-        files: &FilesState<Platform, FS>,
-    ) {
+    pub fn scan(&mut self, global: &GlobalState<Platform>, files: &FilesState<Platform>) {
         self.scan_once(global, files, None);
     }
 
     /// Waits for any of the fds in the poll set to become ready.
-    pub fn wait<FS: ShimFS>(
+    pub fn wait(
         &mut self,
-        global: &GlobalState<Platform, FS>,
+        global: &GlobalState<Platform>,
         cx: &WaitContext<'_, Platform>,
-        files: &FilesState<Platform, FS>,
+        files: &FilesState<Platform>,
     ) -> Result<(), WaitError> {
         if self.scan_once(global, files, None) {
             return Ok(());
@@ -655,10 +655,7 @@ mod test {
         crate::syscalls::tests::test_platform(None)
     }
 
-    fn setup_epoll() -> (
-        crate::Task<TestPlatform, crate::DefaultFS<TestPlatform>>,
-        EpollFile<TestPlatform, crate::DefaultFS<TestPlatform>>,
-    ) {
+    fn setup_epoll() -> (crate::Task<TestPlatform>, EpollFile<TestPlatform>) {
         let task = crate::syscalls::tests::init_platform(None);
 
         let epoll = EpollFile::new();
@@ -764,7 +761,7 @@ mod test {
     fn test_poll() {
         let task = crate::syscalls::tests::init_platform(None);
 
-        let mut set = super::PollSet::with_capacity(0);
+        let mut set = super::PollSet::with_capacity(0).unwrap();
         let eventfd = crate::syscalls::eventfd::EventFile::new(0, EfdFlags::empty());
 
         let typed = task

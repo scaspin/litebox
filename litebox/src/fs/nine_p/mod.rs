@@ -291,7 +291,7 @@ where
         from: WalkingDirHandle<'a>,
         components: &[&str],
     ) -> Result<WalkOutcome<WalkingDirHandle<'a>>, WalkError> {
-        assert!(!components.is_empty());
+        assert_ne!(components, [] as [&str; 0]);
         let (from, _) = from.into_typed::<Self>().into_dir();
         // 9P walks happily into files, so the qids have to be inspected to find where this walk
         // must stop for the resolver's purposes.
@@ -342,8 +342,16 @@ where
                 }
                 .into(),
             ),
-            stop_reason: WalkStopReason::StoppedAtNonDirectory,
+            stop_reason: WalkStopReason::StoppedAtNonDirectory {
+                file_type: qid_type_to_file_type(result.wqids[stopped_at].typ),
+            },
         })
+    }
+
+    fn read_link_at(&self, _dir: &WalkingDirHandle<'_>, name: &str) -> Result<String, WalkError> {
+        // TODO: support `Treadlink` once `qid_type_to_file_type` reports symlinks.
+        litebox_util_log::debug!(name:? = name; "9P symlink targets are not yet readable");
+        Err(PathError::InvalidPathname.into())
     }
 
     fn owned_dir_at(
@@ -352,11 +360,6 @@ where
         flags: OFlags,
     ) -> Result<DirHandle, OpenError> {
         assert_supported_oflags(flags);
-        if flags.intersects(OFlags::WRONLY | OFlags::RDWR) {
-            // TODO(jayb): POSIX requires `EISDIR` when write access is requested on a directory,
-            // but `OpenError` has no such variant yet.
-            unimplemented!()
-        }
         let (fid, is_backend_root) = dir.into_typed::<Self>().into_dir();
         if flags.contains(OFlags::PATH) {
             // An `O_PATH` handle is never opened server-side, so the walked fid can be handed over
@@ -501,16 +504,23 @@ where
         &self,
         dir: DirHandle,
         name: &str,
-        mode: super::Mode,
+        metadata: super::backend::CreationMetadata,
     ) -> Result<FileHandle, OpenError> {
         // `Tlcreate` turns the directory fid into the new file's fid server-side, so it must be
         // handed a private clone rather than the caller's directory handle.
         let fid = self.client.clone_fid(&dir.get_typed::<Self>().fid.fid)?;
         // NOTE: 9P needs to commit to an access mode at creation time. The resolver still enforces
         // the caller's read/write intent via its own `read_allowed`/`write_allowed`.
-        let (_, fid) = self
-            .client
-            .create(fid, name, fcall::LOpenFlags::O_RDWR, mode.bits(), 0)?;
+        //
+        // XXX: `Tlcreate` only carries a gid; the owning uid is whichever user the connection
+        // attached as, so `metadata.owner.user` cannot be honored here.
+        let (_, fid) = self.client.create(
+            fid,
+            name,
+            fcall::LOpenFlags::O_RDWR,
+            metadata.mode.bits(),
+            u32::from(metadata.owner.group),
+        )?;
         Ok(FileHandle::from_typed::<Self>(NinePFileHandle {
             fid: self.own(fid),
         }))
@@ -520,10 +530,16 @@ where
         &self,
         dir: DirHandle,
         name: &str,
-        mode: super::Mode,
+        metadata: super::backend::CreationMetadata,
     ) -> Result<DirHandle, MkdirError> {
         let dir = dir.into_typed::<Self>();
-        self.client.mkdir(&dir.fid.fid, name, mode.bits(), 0)?;
+        // XXX: as in `create_file_at`, `Tmkdir` cannot set the owning uid.
+        self.client.mkdir(
+            &dir.fid.fid,
+            name,
+            metadata.mode.bits(),
+            u32::from(metadata.owner.group),
+        )?;
         // `Tmkdir` only reports the new directory's qid, so a walk is needed to address it.
         //
         // TODO(jayb): the resolver discards this handle, so the walk is pure overhead, and worse, a
@@ -682,6 +698,10 @@ fn qid_type_to_file_type(qid_type: fcall::QidType) -> super::FileType {
     if qid_type.contains(fcall::QidType::DIR) {
         super::FileType::Directory
     } else {
+        if qid_type.contains(fcall::QidType::SYMLINK) {
+            // TODO: report `SymbolicLink` once `read_link_at` supports `Treadlink`.
+            litebox_util_log::debug!("9P symlink treated as a regular file");
+        }
         super::FileType::RegularFile
     }
 }
@@ -904,12 +924,7 @@ impl From<Error> for FileStatusError {
                 ENOENT => FileStatusError::PathError(PathError::NoSuchFileOrDirectory),
                 ENAMETOOLONG => FileStatusError::PathError(PathError::InvalidPathname),
                 ENOTDIR => FileStatusError::PathError(PathError::ComponentNotADirectory),
-                EPERM | EACCES => FileStatusError::PathError(PathError::NoSearchPerms {
-                    #[cfg(debug_assertions)]
-                    dir: String::new(),
-                    #[cfg(debug_assertions)]
-                    perms: super::Mode::empty(),
-                }),
+                EPERM | EACCES => FileStatusError::PathError(PathError::NoSearchPerms),
                 _ => FileStatusError::Io,
             },
             Error::Io | Error::InvalidResponse => FileStatusError::Io,
@@ -983,12 +998,7 @@ impl From<Error> for WalkError {
                 ENOENT => WalkError::PathError(PathError::NoSuchFileOrDirectory),
                 ENAMETOOLONG => WalkError::PathError(PathError::InvalidPathname),
                 ENOTDIR => WalkError::PathError(PathError::ComponentNotADirectory),
-                EPERM | EACCES => WalkError::PathError(PathError::NoSearchPerms {
-                    #[cfg(debug_assertions)]
-                    dir: String::new(),
-                    #[cfg(debug_assertions)]
-                    perms: super::Mode::empty(),
-                }),
+                EPERM | EACCES => WalkError::PathError(PathError::NoSearchPerms),
                 _ => WalkError::Io,
             },
             Error::Io | Error::InvalidResponse => WalkError::Io,

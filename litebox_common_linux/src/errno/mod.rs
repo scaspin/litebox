@@ -115,10 +115,21 @@ impl From<litebox::fs::errors::PathError> for Errno {
     fn from(value: litebox::fs::errors::PathError) -> Self {
         match value {
             litebox::fs::errors::PathError::NoSuchFileOrDirectory => Errno::ENOENT,
-            litebox::fs::errors::PathError::NoSearchPerms { .. } => Errno::EACCES,
+            litebox::fs::errors::PathError::NoSearchPerms => Errno::EACCES,
             litebox::fs::errors::PathError::InvalidPathname => Errno::EINVAL,
             litebox::fs::errors::PathError::MissingComponent => Errno::ENOENT,
             litebox::fs::errors::PathError::ComponentNotADirectory => Errno::ENOTDIR,
+            litebox::fs::errors::PathError::TooManySymlinks => Errno::ELOOP,
+        }
+    }
+}
+
+impl From<litebox::fs::errors::WalkError> for Errno {
+    fn from(value: litebox::fs::errors::WalkError) -> Self {
+        match value {
+            litebox::fs::errors::WalkError::Io => Errno::EIO,
+            litebox::fs::errors::WalkError::PathError(path_error) => path_error.into(),
+            _ => unimplemented!(),
         }
     }
 }
@@ -186,6 +197,7 @@ impl From<litebox::net::errors::CloseError> for Errno {
 impl From<litebox::fs::errors::ReadError> for Errno {
     fn from(value: litebox::fs::errors::ReadError) -> Self {
         match value {
+            litebox::fs::errors::ReadError::ClosedFd => Errno::EBADF,
             litebox::fs::errors::ReadError::NotAFile => Errno::EISDIR,
             litebox::fs::errors::ReadError::NotForReading => Errno::EBADF,
             litebox::fs::errors::ReadError::Io => Errno::EIO,
@@ -213,6 +225,7 @@ impl From<litebox::fs::errors::SeekError> for Errno {
             }
             litebox::fs::errors::SeekError::InvalidOffset => Errno::EINVAL,
             litebox::fs::errors::SeekError::NonSeekable => Errno::ESPIPE,
+            litebox::fs::errors::SeekError::NotOpenForSeeking => Errno::EBADF,
             litebox::fs::errors::SeekError::Io => Errno::EIO,
             _ => unimplemented!(),
         }
@@ -235,10 +248,10 @@ impl From<litebox::fs::errors::MkdirError> for Errno {
 impl From<litebox::platform::page_mgmt::AllocationError> for Errno {
     fn from(value: litebox::platform::page_mgmt::AllocationError) -> Self {
         match value {
-            litebox::platform::page_mgmt::AllocationError::Unaligned
-            | litebox::platform::page_mgmt::AllocationError::AboveMaxAddress => Errno::EINVAL,
+            litebox::platform::page_mgmt::AllocationError::Unaligned => Errno::EINVAL,
             litebox::platform::page_mgmt::AllocationError::BelowMinAddress => Errno::EPERM,
             litebox::platform::page_mgmt::AllocationError::OutOfMemory
+            | litebox::platform::page_mgmt::AllocationError::AboveMaxAddress
             | litebox::platform::page_mgmt::AllocationError::AddressPartiallyInUse
             | litebox::platform::page_mgmt::AllocationError::AddressInUseByPlatform => {
                 Errno::ENOMEM
@@ -259,35 +272,36 @@ impl From<litebox::platform::page_mgmt::DeallocationError> for Errno {
     }
 }
 
-impl From<litebox::mm::linux::VmemUnmapError> for Errno {
-    fn from(value: litebox::mm::linux::VmemUnmapError) -> Self {
+impl From<crate::vmem::VmemUnmapError> for Errno {
+    fn from(value: crate::vmem::VmemUnmapError) -> Self {
         match value {
-            litebox::mm::linux::VmemUnmapError::UnAligned => Errno::EINVAL,
-            litebox::mm::linux::VmemUnmapError::UnmapError(e) => e.into(),
+            crate::vmem::VmemUnmapError::UnAligned => Errno::EINVAL,
+            crate::vmem::VmemUnmapError::InvalidRange(_) => Errno::EINVAL,
+            crate::vmem::VmemUnmapError::UnmapError(e) => e.into(),
         }
     }
 }
 
-impl From<litebox::mm::linux::VmemResetError> for Errno {
-    fn from(value: litebox::mm::linux::VmemResetError) -> Self {
+impl From<crate::vmem::VmemResetError> for Errno {
+    fn from(value: crate::vmem::VmemResetError) -> Self {
         match value {
-            litebox::mm::linux::VmemResetError::UnAligned => Errno::EINVAL,
-            litebox::mm::linux::VmemResetError::AlreadyUnallocated => Errno::ENOMEM,
-            litebox::mm::linux::VmemResetError::FileBacked => Errno::EINVAL,
+            crate::vmem::VmemResetError::UnAligned => Errno::EINVAL,
+            crate::vmem::VmemResetError::AlreadyUnallocated => Errno::ENOMEM,
+            crate::vmem::VmemResetError::FileBacked => Errno::EINVAL,
         }
     }
 }
 
-impl From<litebox::mm::linux::MappingError> for Errno {
-    fn from(value: litebox::mm::linux::MappingError) -> Self {
+impl From<crate::vmem::MappingError> for Errno {
+    fn from(value: crate::vmem::MappingError) -> Self {
         match value {
-            litebox::mm::linux::MappingError::UnAligned => Errno::EINVAL,
-            litebox::mm::linux::MappingError::OutOfMemory => Errno::ENOMEM,
-            litebox::mm::linux::MappingError::BadFD(_) => Errno::EBADF,
-            litebox::mm::linux::MappingError::NotAFile => Errno::EISDIR,
-            litebox::mm::linux::MappingError::NotForReading => Errno::EACCES,
-            litebox::mm::linux::MappingError::MapError(e) => e.into(),
-            _ => unimplemented!(),
+            crate::vmem::MappingError::UnAligned => Errno::EINVAL,
+            crate::vmem::MappingError::OutOfMemory => Errno::ENOMEM,
+            crate::vmem::MappingError::BadFD(_) => Errno::EBADF,
+            crate::vmem::MappingError::NotAFile => Errno::EISDIR,
+            crate::vmem::MappingError::NotForReading => Errno::EACCES,
+            crate::vmem::MappingError::MapError(e) => e.into(),
+            crate::vmem::MappingError::ProtectError(e) => e.into(),
         }
     }
 }
@@ -295,9 +309,11 @@ impl From<litebox::mm::linux::MappingError> for Errno {
 impl From<litebox::platform::page_mgmt::RemapError> for Errno {
     fn from(value: litebox::platform::page_mgmt::RemapError) -> Self {
         match value {
+            litebox::platform::page_mgmt::RemapError::UnsupportedByPlatform => Errno::ENOSYS,
             litebox::platform::page_mgmt::RemapError::Unaligned
             | litebox::platform::page_mgmt::RemapError::Overlapping => Errno::EINVAL,
-            litebox::platform::page_mgmt::RemapError::AlreadyAllocated
+            litebox::platform::page_mgmt::RemapError::InvalidRange
+            | litebox::platform::page_mgmt::RemapError::AlreadyAllocated
             | litebox::platform::page_mgmt::RemapError::AlreadyUnallocated => Errno::EFAULT,
             litebox::platform::page_mgmt::RemapError::OutOfMemory => Errno::ENOMEM,
             _ => unimplemented!(),
@@ -315,21 +331,14 @@ impl From<litebox::platform::page_mgmt::PermissionUpdateError> for Errno {
     }
 }
 
-impl From<litebox::mm::linux::VmemProtectError> for Errno {
-    fn from(value: litebox::mm::linux::VmemProtectError) -> Self {
+impl From<crate::vmem::VmemProtectError> for Errno {
+    fn from(value: crate::vmem::VmemProtectError) -> Self {
         match value {
-            litebox::mm::linux::VmemProtectError::UnAligned(_) => Errno::EINVAL,
-            litebox::mm::linux::VmemProtectError::InvalidRange(_) => Errno::ENOMEM,
-            litebox::mm::linux::VmemProtectError::NoAccess { .. } => Errno::EACCES,
-            litebox::mm::linux::VmemProtectError::ProtectError(e) => e.into(),
-        }
-    }
-}
-
-impl From<litebox::path::ConversionError> for Errno {
-    fn from(value: litebox::path::ConversionError) -> Self {
-        match value {
-            litebox::path::ConversionError::FailedToConvertTo(_) => Errno::EINVAL,
+            crate::vmem::VmemProtectError::UnAligned(_) => Errno::EINVAL,
+            crate::vmem::VmemProtectError::InvalidRange(_) => Errno::ENOMEM,
+            crate::vmem::VmemProtectError::NoAccess { .. } => Errno::EACCES,
+            crate::vmem::VmemProtectError::UnsupportedProtection => Errno::EINVAL,
+            crate::vmem::VmemProtectError::ProtectError(e) => e.into(),
         }
     }
 }
@@ -337,6 +346,8 @@ impl From<litebox::path::ConversionError> for Errno {
 impl From<litebox::fs::errors::FileStatusError> for Errno {
     fn from(value: litebox::fs::errors::FileStatusError) -> Self {
         match value {
+            litebox::fs::errors::FileStatusError::ClosedFd => Errno::EBADF,
+            litebox::fs::errors::FileStatusError::Io => Errno::EIO,
             litebox::fs::errors::FileStatusError::PathError(path_error) => path_error.into(),
             _ => unimplemented!(),
         }
@@ -356,8 +367,18 @@ impl From<litebox::net::errors::AcceptError> for Errno {
     fn from(value: litebox::net::errors::AcceptError) -> Self {
         match value {
             litebox::net::errors::AcceptError::InvalidFd => Errno::EBADF,
-            litebox::net::errors::AcceptError::NotListening => Errno::ENOTCONN,
+            litebox::net::errors::AcceptError::NotListening => Errno::EINVAL,
             litebox::net::errors::AcceptError::NoConnectionsReady => Errno::EAGAIN,
+            _ => unimplemented!(),
+        }
+    }
+}
+
+impl From<litebox::net::errors::ShutdownError> for Errno {
+    fn from(value: litebox::net::errors::ShutdownError) -> Self {
+        match value {
+            litebox::net::errors::ShutdownError::InvalidFd => Errno::EBADF,
+            litebox::net::errors::ShutdownError::NotConnected => Errno::ENOTCONN,
             _ => unimplemented!(),
         }
     }
@@ -383,8 +404,12 @@ impl From<litebox::net::errors::ConnectError> for Errno {
             litebox::net::errors::ConnectError::PortAllocationFailure(_) => Errno::EADDRINUSE,
             litebox::net::errors::ConnectError::Unaddressable => Errno::ECONNREFUSED,
             litebox::net::errors::ConnectError::InProgress => Errno::EINPROGRESS,
+            litebox::net::errors::ConnectError::AlreadyInProgress => Errno::EALREADY,
+            litebox::net::errors::ConnectError::AlreadyConnected => Errno::EISCONN,
             litebox::net::errors::ConnectError::InvalidState => Errno::ECONNREFUSED,
             litebox::net::errors::ConnectError::TimedOut => Errno::ETIMEDOUT,
+            litebox::net::errors::ConnectError::ConnectionReset => Errno::ECONNRESET,
+            litebox::net::errors::ConnectError::ConnectionAborted => Errno::ECONNABORTED,
             _ => unimplemented!(),
         }
     }
@@ -540,6 +565,7 @@ impl From<litebox::fs::errors::ReadDirError> for Errno {
     fn from(value: litebox::fs::errors::ReadDirError) -> Self {
         match value {
             litebox::fs::errors::ReadDirError::NotADirectory => Errno::ENOTDIR,
+            litebox::fs::errors::ReadDirError::NotOpenForReading => Errno::EBADF,
             _ => unimplemented!(),
         }
     }
@@ -601,6 +627,7 @@ impl From<litebox::fs::errors::TruncateError> for Errno {
         match value {
             litebox::fs::errors::TruncateError::IsDirectory => Errno::EISDIR,
             litebox::fs::errors::TruncateError::NotForWriting => Errno::EACCES,
+            litebox::fs::errors::TruncateError::NotOpenForWriting => Errno::EBADF,
             litebox::fs::errors::TruncateError::IsTerminalDevice => Errno::EINVAL,
             litebox::fs::errors::TruncateError::ClosedFd => Errno::EBADF,
             litebox::fs::errors::TruncateError::Io => Errno::EIO,

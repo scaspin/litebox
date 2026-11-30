@@ -33,7 +33,7 @@ use crate::fs::{DirEntry, FileType};
 
 use super::{
     Mode, NodeInfo, OFlags, UserInfo,
-    backend::{DirHandle, FileHandle, HandleRef, WalkingDirHandle},
+    backend::{CreationMetadata, DirHandle, FileHandle, HandleRef, WalkingDirHandle},
     errors::{
         ChmodError, ChownError, MkdirError, OpenError, PathError, ReadDirError, ReadError,
         RmdirError, TruncateError, UnlinkError, WalkError, WriteError,
@@ -102,7 +102,9 @@ impl super::backend::Backend for TarRo {
                 return Ok(super::backend::WalkOutcome {
                     components: walked_components,
                     last: WalkingDirHandle::from_typed::<Self>(current),
-                    stop_reason: super::backend::WalkStopReason::StoppedAtNonDirectory,
+                    stop_reason: super::backend::WalkStopReason::StoppedAtNonDirectory {
+                        file_type: FileType::RegularFile,
+                    },
                 });
             };
 
@@ -122,6 +124,10 @@ impl super::backend::Backend for TarRo {
             last: WalkingDirHandle::from_typed::<Self>(current),
             stop_reason: super::backend::WalkStopReason::CompleteDirectory,
         })
+    }
+
+    fn read_link_at(&self, _dir: &WalkingDirHandle<'_>, _name: &str) -> Result<String, WalkError> {
+        Err(PathError::InvalidPathname.into())
     }
 
     fn owned_dir_at(
@@ -259,12 +265,17 @@ impl super::backend::Backend for TarRo {
         &self,
         _dir: DirHandle,
         _name: &str,
-        _mode: Mode,
+        _metadata: CreationMetadata,
     ) -> Result<FileHandle, OpenError> {
         Err(OpenError::ReadOnlyFileSystem)
     }
 
-    fn mkdir_at(&self, _dir: DirHandle, _name: &str, _mode: Mode) -> Result<DirHandle, MkdirError> {
+    fn mkdir_at(
+        &self,
+        _dir: DirHandle,
+        _name: &str,
+        _metadata: CreationMetadata,
+    ) -> Result<DirHandle, MkdirError> {
         Err(MkdirError::ReadOnlyFileSystem)
     }
 
@@ -341,7 +352,7 @@ impl TarIndex {
                 continue;
             };
             let path = normalize_tar_filename(path);
-            assert!(!path.is_empty());
+            assert_ne!(path, "");
 
             let data = entry.data();
             let start = (data.as_ptr() as usize).checked_sub(base_ptr).unwrap();

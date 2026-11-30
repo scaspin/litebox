@@ -4,6 +4,7 @@
 //! [`Backend`] for filesystems supported by [`super::resolver`]
 
 use alloc::boxed::Box;
+use alloc::string::String;
 use alloc::vec::Vec;
 use core::any::{Any, TypeId};
 use core::marker::PhantomData;
@@ -14,7 +15,7 @@ use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, ReadDirError, ReadError,
     RmdirError, TruncateError, UnlinkError, WalkError, WriteError,
 };
-use super::{DirEntry, FileStatus, Mode, OFlags, UserInfo};
+use super::{DirEntry, FileStatus, FileType, Mode, OFlags, UserInfo};
 
 /// How a backend file handle participates in seek.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +60,9 @@ pub trait Backend: private::Sealed + Send + Sync + Any {
         from: WalkingDirHandle<'a>,
         components: &[&str],
     ) -> Result<WalkOutcome<WalkingDirHandle<'a>>, WalkError>;
+
+    /// Read the unexpanded target of the symlink `name` in `dir`.
+    fn read_link_at(&self, dir: &WalkingDirHandle<'_>, name: &str) -> Result<String, WalkError>;
 
     /// Take an owned handle to a `dir` found via a walk, validating any open `flags`.
     fn owned_dir_at(
@@ -129,16 +133,21 @@ pub trait Backend: private::Sealed + Send + Sync + Any {
     /// Status of an open file or directory handle.
     fn status(&self, h: HandleRef<'_>) -> Result<FileStatus, FileStatusError>;
 
-    /// Create a new file at `parent` with the given `name` and `mode`.
+    /// Create a new file at `parent` with the given `name` and metadata.
     fn create_file_at(
         &self,
         dir: DirHandle,
         name: &str,
-        mode: Mode,
+        metadata: CreationMetadata,
     ) -> Result<FileHandle, OpenError>;
 
-    /// Create a new directory at `parent` with the given `name` and `mode`.
-    fn mkdir_at(&self, dir: DirHandle, name: &str, mode: Mode) -> Result<DirHandle, MkdirError>;
+    /// Create a new directory at `parent` with the given `name` and metadata.
+    fn mkdir_at(
+        &self,
+        dir: DirHandle,
+        name: &str,
+        metadata: CreationMetadata,
+    ) -> Result<DirHandle, MkdirError>;
 
     /// Remove the file `name` at `parent`.
     fn unlink_at(&self, dir: DirHandle, name: &str) -> Result<(), UnlinkError>;
@@ -257,6 +266,19 @@ impl<'a> WalkingDirHandle<'a> {
         // that the allocation has the expected concrete type.
         unsafe { *Box::from_raw(self.raw.into_raw().cast::<B::WalkingDirHandle<'a>>()) }
     }
+
+    /// Borrowing version of [`Self::into_typed`].
+    pub(super) fn as_typed<B: BackendHandles + 'static>(&self) -> &B::WalkingDirHandle<'a> {
+        assert_eq!(
+            self.backend_type,
+            TypeId::of::<B>(),
+            "backend walking directory handle type mismatch"
+        );
+        // SAFETY: as in `into_typed`, the boxed value is a `B::WalkingDirHandle<'a>`; casting the
+        // trait-object pointer to a thin pointer keeps its data address, and the borrow is tied
+        // to `self`, which owns the allocation.
+        unsafe { &*core::ptr::from_ref(&*self.raw).cast::<B::WalkingDirHandle<'a>>() }
+    }
 }
 
 impl FileHandle {
@@ -328,10 +350,20 @@ pub(super) enum WalkStopReason {
     /// All requested components were walked, and `last` is the requested directory.
     CompleteDirectory,
     /// The next requested component exists but is not a directory; `last` is its parent directory.
-    StoppedAtNonDirectory,
+    StoppedAtNonDirectory { file_type: FileType },
     /// The backend stopped early; the resolver should continue walking from `last`.
     #[expect(dead_code, reason = "no backend currently returns partial walks")]
     Continue,
+}
+
+/// The metadata a backend stamps onto a newly created file or directory.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub struct CreationMetadata {
+    /// Permission bits for the new node.
+    pub mode: Mode,
+    /// Owner of the new node.
+    pub owner: UserInfo,
 }
 
 /// A backend item plus permission metadata for resolver-side checks.

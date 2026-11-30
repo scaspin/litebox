@@ -3,7 +3,8 @@
 
 //! VTL1 physical memory layout (LVBS-specific)
 
-pub const PAGE_SIZE: usize = 4096;
+pub use litebox_common_lvbs::PAGE_SIZE;
+
 pub const PAGE_SHIFT: usize = 12;
 pub const PTES_PER_PAGE: usize = 512;
 
@@ -36,6 +37,42 @@ pub const VTL1_REMAP_PDPT_PAGE: usize = VTL1_KERNEL_STACK_PAGE + 1;
 /// covering the full 16 MiB of VTL1 pre-populated memory.
 pub const VTL1_REMAP_PDE_PAGE: usize = VTL1_REMAP_PDPT_PAGE + 1;
 
+/// Vault backing pages in the unused boot gap, excluded from the normal mapping
+/// and allocator. The PRK page, then one private stack per vault slot.
+pub const VTL1_VAULT_START_PAGE: usize = VTL1_REMAP_PDE_PAGE + 1;
+// IDKS P-384 signing needs ~26 KiB in debug and ~8.3 KiB in release.
+pub const VTL1_VAULT_STACK_PAGES: usize = if cfg!(debug_assertions) { 16 } else { 4 };
+/// Requested concurrent vault entries: 4, or the largest `vault-slots-*` feature.
+const VTL1_VAULT_REQUESTED_SLOTS: usize = if cfg!(feature = "vault-slots-32") {
+    32
+} else if cfg!(feature = "vault-slots-16") {
+    16
+} else if cfg!(feature = "vault-slots-8") {
+    8
+} else {
+    4
+};
+/// Slots that fit between the PRK page and the initial heap (14 with debug stacks).
+const VTL1_VAULT_MAX_SLOTS: usize =
+    (VTL1_INIT_HEAP_START_PAGE - VTL1_VAULT_START_PAGE - 1) / VTL1_VAULT_STACK_PAGES;
+/// Concurrent vault entries: the requested count, capped to what fits.
+pub const VTL1_VAULT_SLOTS: usize = if VTL1_VAULT_REQUESTED_SLOTS < VTL1_VAULT_MAX_SLOTS {
+    VTL1_VAULT_REQUESTED_SLOTS
+} else {
+    VTL1_VAULT_MAX_SLOTS
+};
+pub const VTL1_VAULT_PAGES: usize = 1 + VTL1_VAULT_SLOTS * VTL1_VAULT_STACK_PAGES;
+const _: () = assert!(VTL1_VAULT_START_PAGE + VTL1_VAULT_PAGES <= VTL1_INIT_HEAP_START_PAGE);
+
+pub(crate) fn vault_frame_range(
+    memory_start: x86_64::PhysAddr,
+) -> x86_64::structures::paging::frame::PhysFrameRange {
+    use x86_64::structures::paging::PhysFrame;
+    let start =
+        PhysFrame::containing_address(memory_start) + u64::try_from(VTL1_VAULT_START_PAGE).unwrap();
+    PhysFrame::range(start, start + u64::try_from(VTL1_VAULT_PAGES).unwrap())
+}
+
 /// Number of VTL0 PTE pages available for the Phase 1 high-canonical mapping.
 /// All 8 PTE pages are used, covering 8 * 2 MiB = 16 MiB.
 ///
@@ -57,6 +94,8 @@ unsafe extern "C" {
     static _heap_start: u8;
     static _text_start: u8;
     static _text_end: u8;
+    static _rodata_start: u8;
+    static _rodata_end: u8;
     static _hvcall_page_start: u8;
     static _rela_start: u8;
     static _rela_end: u8;
@@ -89,6 +128,18 @@ pub fn get_text_end_address() -> u64 {
     &raw const _text_end as u64
 }
 
+/// Returns the start address of the VTL1 kernel `.rodata` section.
+#[inline]
+pub fn get_rodata_start_address() -> u64 {
+    &raw const _rodata_start as u64
+}
+
+/// Returns the end address (exclusive) of the VTL1 kernel `.rodata` section.
+#[inline]
+pub fn get_rodata_end_address() -> u64 {
+    &raw const _rodata_end as u64
+}
+
 /// Returns the start address of the Hyper-V hypercall code page.
 #[inline]
 pub fn get_hvcall_page_start_address() -> u64 {
@@ -105,4 +156,24 @@ pub fn get_rela_start_address() -> u64 {
 #[inline]
 pub fn get_rela_end_address() -> u64 {
     &raw const _rela_end as u64
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vault_reservation_fits_between_boot_tables_and_heap() {
+        let base = x86_64::PhysAddr::new(0x0800_0000);
+        let range = vault_frame_range(base);
+        assert_eq!(
+            range.start.start_address(),
+            base + (VTL1_VAULT_START_PAGE * PAGE_SIZE) as u64
+        );
+        assert_eq!(range.end - range.start, VTL1_VAULT_PAGES as u64);
+        assert!(
+            range.start.start_address() >= base + ((VTL1_REMAP_PDE_PAGE + 1) * PAGE_SIZE) as u64
+        );
+        assert!(range.end.start_address() <= base + (VTL1_INIT_HEAP_START_PAGE * PAGE_SIZE) as u64);
+    }
 }

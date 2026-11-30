@@ -12,12 +12,14 @@ use alloc::boxed::Box;
 use core::mem::size_of;
 use litebox::platform::RawConstPointer as _;
 use litebox::utils::TruncateExt;
-use litebox_common_linux::{PtRegs, errno::Errno};
 use num_enum::TryFromPrimitive;
 use syscall_nr::{LdelfSyscallNr, TeeSyscallNr};
 use zerocopy::{FromBytes, Immutable, IntoBytes, KnownLayout};
 
 pub mod syscall_nr;
+
+/// Page size required by the OP-TEE shared-memory ABI.
+pub const PAGE_SIZE: usize = 4096;
 
 /// Maximum size for a single memref parameter in syscalls that copy data
 /// between TA and OP-TEE shim.
@@ -31,9 +33,9 @@ const MAX_SYSCALL_COPY_SIZE: usize = 8 * 1024 * 1024;
 const MAX_CRYP_OBJ_POPULATE_ATTRS: usize = 1;
 
 #[inline]
-fn checked_syscall_copy_size(size: usize) -> Result<usize, Errno> {
+fn checked_syscall_copy_size(size: usize) -> Result<usize, TeeResult> {
     if size > MAX_SYSCALL_COPY_SIZE {
-        return Err(Errno::EINVAL);
+        return Err(TeeResult::BadParameters);
     }
     Ok(size)
 }
@@ -151,14 +153,11 @@ pub enum SyscallRequest<Platform: litebox::platform::RawPointerProvider> {
     },
 }
 
-// `litebox_common_optee` does use error codes for OP-TEE-like world (TAs) and Linux-like world (the LVBS platform).
-// for the below syscall handling, we use Linux error codes (i.e., `Errno`) because any errors will be returned
-// to the LVBS platform or runner.
 impl<Platform: litebox::platform::RawPointerProvider> SyscallRequest<Platform> {
-    pub fn try_from_raw(syscall_number: usize, ctx: &PtRegs) -> Result<Self, Errno> {
-        let ctx = SyscallContext::from_pt_regs(ctx);
-        let sysnr = u32::try_from(syscall_number).map_err(|_| Errno::ENOSYS)?;
-        let dispatcher = match TeeSyscallNr::try_from(sysnr).map_err(|_| Errno::ENOSYS)? {
+    /// Decodes a raw OP-TEE syscall number and register context.
+    pub fn try_from_raw(syscall_number: usize, ctx: &SyscallContext) -> Result<Self, TeeResult> {
+        let sysnr = u32::try_from(syscall_number).map_err(|_| TeeResult::NotSupported)?;
+        let dispatcher = match TeeSyscallNr::try_from(sysnr).map_err(|_| TeeResult::NotSupported)? {
             TeeSyscallNr::Return => SyscallRequest::Return {
                 ret: ctx.syscall_arg(0),
             },
@@ -171,7 +170,7 @@ impl<Platform: litebox::platform::RawPointerProvider> SyscallRequest<Platform> {
             },
             TeeSyscallNr::GetProperty => SyscallRequest::GetProperty {
                 prop_set: TeePropSet::try_from_usize(ctx.syscall_arg(0))?,
-                index: u32::try_from(ctx.syscall_arg(1)).map_err(|_| Errno::EINVAL)?,
+                index: u32::try_from(ctx.syscall_arg(1)).map_err(|_| TeeResult::BadParameters)?,
                 name: Platform::RawMutPointer::from_usize(ctx.syscall_arg(2)),
                 name_len: Platform::RawMutPointer::from_usize(ctx.syscall_arg(3)),
                 buf: Platform::RawMutPointer::from_usize(ctx.syscall_arg(4)),
@@ -186,18 +185,22 @@ impl<Platform: litebox::platform::RawPointerProvider> SyscallRequest<Platform> {
             },
             TeeSyscallNr::OpenTaSession => SyscallRequest::OpenTaSession {
                 ta_uuid: Platform::RawConstPointer::from_usize(ctx.syscall_arg(0)),
-                cancel_req_to: u32::try_from(ctx.syscall_arg(1)).map_err(|_| Errno::EINVAL)?,
+                cancel_req_to: u32::try_from(ctx.syscall_arg(1))
+                    .map_err(|_| TeeResult::BadParameters)?,
                 usr_params: Platform::RawConstPointer::from_usize(ctx.syscall_arg(2)),
                 ta_sess_id: Platform::RawMutPointer::from_usize(ctx.syscall_arg(3)),
                 ret_orig: Platform::RawMutPointer::from_usize(ctx.syscall_arg(4)),
             },
             TeeSyscallNr::CloseTaSession => SyscallRequest::CloseTaSession {
-                ta_sess_id: u32::try_from(ctx.syscall_arg(0)).map_err(|_| Errno::EINVAL)?,
+                ta_sess_id: u32::try_from(ctx.syscall_arg(0))
+                    .map_err(|_| TeeResult::BadParameters)?,
             },
             TeeSyscallNr::InvokeTaCommand => SyscallRequest::InvokeTaCommand {
-                ta_sess_id: u32::try_from(ctx.syscall_arg(0)).map_err(|_| Errno::EINVAL)?,
-                cancel_req_to: u32::try_from(ctx.syscall_arg(1)).map_err(|_| Errno::EINVAL)?,
-                cmd_id: u32::try_from(ctx.syscall_arg(2)).map_err(|_| Errno::EINVAL)?,
+                ta_sess_id: u32::try_from(ctx.syscall_arg(0))
+                    .map_err(|_| TeeResult::BadParameters)?,
+                cancel_req_to: u32::try_from(ctx.syscall_arg(1))
+                    .map_err(|_| TeeResult::BadParameters)?,
+                cmd_id: u32::try_from(ctx.syscall_arg(2)).map_err(|_| TeeResult::BadParameters)?,
                 params: Platform::RawMutPointer::from_usize(ctx.syscall_arg(3)),
                 ret_orig: Platform::RawMutPointer::from_usize(ctx.syscall_arg(4)),
             },
@@ -245,7 +248,8 @@ impl<Platform: litebox::platform::RawPointerProvider> SyscallRequest<Platform> {
             },
             TeeSyscallNr::CrypObjAlloc => SyscallRequest::CrypObjAlloc {
                 typ: TeeObjectType::try_from_usize(ctx.syscall_arg(0))?,
-                max_size: u32::try_from(ctx.syscall_arg(1)).map_err(|_| Errno::EINVAL)?,
+                max_size: u32::try_from(ctx.syscall_arg(1))
+                    .map_err(|_| TeeResult::BadParameters)?,
                 obj: Platform::RawMutPointer::from_usize(ctx.syscall_arg(2)),
             },
             TeeSyscallNr::CrypObjClose => SyscallRequest::CrypObjClose {
@@ -260,7 +264,7 @@ impl<Platform: litebox::platform::RawPointerProvider> SyscallRequest<Platform> {
                 attr_count: if ctx.syscall_arg(2) <= MAX_CRYP_OBJ_POPULATE_ATTRS {
                     ctx.syscall_arg(2)
                 } else {
-                    return Err(Errno::EINVAL);
+                    return Err(TeeResult::BadParameters);
                 },
             },
             TeeSyscallNr::CrypObjCopy => SyscallRequest::CrypObjCopy {
@@ -271,7 +275,7 @@ impl<Platform: litebox::platform::RawPointerProvider> SyscallRequest<Platform> {
                 buf: Platform::RawMutPointer::from_usize(ctx.syscall_arg(0)),
                 blen: ctx.syscall_arg(1),
             },
-            _ => return Err(Errno::ENOSYS),
+            _ => return Err(TeeResult::NotSupported),
         };
 
         Ok(dispatcher)
@@ -305,10 +309,11 @@ macro_rules! open_enum {
         #[allow(non_upper_case_globals)]
         impl $name {
             $($pub const $variant: $name = $name($value);)*
-            $pub fn try_from_usize(value: usize) -> Result<Self, Errno> {
-                Ok(match <$ty>::try_from(value).map_err(|_| Errno::EINVAL)? {
+            /// Converts a machine-sized syscall argument into a supported enum value.
+            $pub fn try_from_usize(value: usize) -> Result<Self, TeeResult> {
+                Ok(match <$ty>::try_from(value).map_err(|_| TeeResult::BadParameters)? {
                     $($value => Self::$variant,)*
-                    _ => return Err(Errno::EINVAL),
+                    _ => return Err(TeeResult::BadParameters),
                 })
             }
             /// Get the underlying value for `self`.
@@ -337,24 +342,9 @@ impl SyscallContext {
         }
     }
 
+    /// Creates a syscall context from its raw argument registers.
     pub fn new(args: &[usize; MAX_SYSCALL_ARGS]) -> Self {
         SyscallContext { args: *args }
-    }
-
-    /// Create OP-TEE TA's `SyscallContext` from `PtRegs`.
-    pub fn from_pt_regs(pt_regs: &PtRegs) -> Self {
-        SyscallContext {
-            args: [
-                pt_regs.rdi,
-                pt_regs.rsi,
-                pt_regs.rdx,
-                pt_regs.r10,
-                pt_regs.r8,
-                pt_regs.r9,
-                pt_regs.r12,
-                pt_regs.r13,
-            ],
-        }
     }
 }
 
@@ -368,9 +358,10 @@ pub struct TeeObjHandle(pub u32);
 impl TeeObjHandle {
     pub const NULL: Self = TeeObjHandle(0);
 
-    pub fn try_from_usize(value: usize) -> Result<Self, Errno> {
+    /// Converts a machine-sized value into an OP-TEE object handle.
+    pub fn try_from_usize(value: usize) -> Result<Self, TeeResult> {
         u32::try_from(value)
-            .map_err(|_| Errno::EINVAL)
+            .map_err(|_| TeeResult::BadParameters)
             .map(TeeObjHandle)
     }
 }
@@ -383,9 +374,10 @@ impl TeeObjHandle {
 pub struct TeeCrypStateHandle(pub u32);
 
 impl TeeCrypStateHandle {
-    pub fn try_from_usize(value: usize) -> Result<Self, Errno> {
+    /// Converts a machine-sized value into an OP-TEE cryptographic-state handle.
+    pub fn try_from_usize(value: usize) -> Result<Self, TeeResult> {
         u32::try_from(value)
-            .map_err(|_| Errno::EINVAL)
+            .map_err(|_| TeeResult::BadParameters)
             .map(TeeCrypStateHandle)
     }
 }
@@ -397,9 +389,10 @@ impl TeeCrypStateHandle {
 pub struct TaSessionId(pub u32);
 
 impl TaSessionId {
-    pub fn try_from_usize(value: usize) -> Result<Self, Errno> {
+    /// Converts a machine-sized value into a trusted-application session ID.
+    pub fn try_from_usize(value: usize) -> Result<Self, TeeResult> {
         u32::try_from(value)
-            .map_err(|_| Errno::EINVAL)
+            .map_err(|_| TeeResult::BadParameters)
             .map(TaSessionId)
     }
 }
@@ -412,9 +405,10 @@ impl TaSessionId {
 pub struct CommandId(pub u32);
 
 impl CommandId {
-    pub fn try_from_usize(value: usize) -> Result<Self, Errno> {
+    /// Converts a machine-sized value into a trusted-application command ID.
+    pub fn try_from_usize(value: usize) -> Result<Self, TeeResult> {
         u32::try_from(value)
-            .map_err(|_| Errno::EINVAL)
+            .map_err(|_| TeeResult::BadParameters)
             .map(CommandId)
     }
 }
@@ -530,18 +524,20 @@ impl UteeParams {
         })
     }
 
-    pub fn get_type(&self, index: usize) -> Result<TeeParamType, Errno> {
+    /// Returns the parameter type stored at `index`.
+    pub fn get_type(&self, index: usize) -> Result<TeeParamType, TeeResult> {
         let type_byte = match index {
             0 => self.types.type_0(),
             1 => self.types.type_1(),
             2 => self.types.type_2(),
             3 => self.types.type_3(),
-            _ => return Err(Errno::EINVAL),
+            _ => return Err(TeeResult::BadParameters),
         };
-        TeeParamType::try_from(type_byte).map_err(|_| Errno::EINVAL)
+        TeeParamType::try_from(type_byte).map_err(|_| TeeResult::BadParameters)
     }
 
-    pub fn get_values(&self, index: usize) -> Result<Option<(u64, u64)>, Errno> {
+    /// Returns the value pair stored at `index`, or `None` for an unused parameter.
+    pub fn get_values(&self, index: usize) -> Result<Option<(u64, u64)>, TeeResult> {
         if self.get_type(index)? == TeeParamType::None {
             Ok(None)
         } else {
@@ -550,20 +546,27 @@ impl UteeParams {
         }
     }
 
-    pub fn set_type(&mut self, index: usize, param_type: TeeParamType) -> Result<(), Errno> {
+    /// Sets the parameter type at `index`.
+    pub fn set_type(&mut self, index: usize, param_type: TeeParamType) -> Result<(), TeeResult> {
         match index {
             0 => self.types.set_type_0(param_type as u8),
             1 => self.types.set_type_1(param_type as u8),
             2 => self.types.set_type_2(param_type as u8),
             3 => self.types.set_type_3(param_type as u8),
-            _ => return Err(Errno::EINVAL),
+            _ => return Err(TeeResult::BadParameters),
         }
         Ok(())
     }
 
-    pub fn set_values(&mut self, index: usize, value_a: u64, value_b: u64) -> Result<(), Errno> {
+    /// Sets the value pair stored at `index`.
+    pub fn set_values(
+        &mut self,
+        index: usize,
+        value_a: u64,
+        value_b: u64,
+    ) -> Result<(), TeeResult> {
         if index >= Self::TEE_NUM_PARAMS {
-            return Err(Errno::EINVAL);
+            return Err(TeeResult::BadParameters);
         }
         let base_index = index * 2;
         self.vals[base_index] = value_a;
@@ -571,6 +574,7 @@ impl UteeParams {
         Ok(())
     }
 
+    /// Creates an empty parameter collection.
     pub fn new() -> Self {
         Self::default()
     }
@@ -582,12 +586,25 @@ impl UteeParams {
 #[derive(Clone)]
 pub enum UteeParamOwned {
     None,
-    ValueInput { value_a: u64, value_b: u64 },
+    ValueInput {
+        value_a: u64,
+        value_b: u64,
+    },
     ValueOutput,
-    ValueInout { value_a: u64, value_b: u64 },
-    MemrefInput { data: Box<[u8]> },
-    MemrefOutput { buffer_size: usize },
-    MemrefInout { data: Box<[u8]>, buffer_size: usize },
+    ValueInout {
+        value_a: u64,
+        value_b: u64,
+    },
+    MemrefInput {
+        data: Option<Box<[u8]>>,
+    },
+    MemrefOutput {
+        buffer_size: usize,
+    },
+    MemrefInout {
+        data: Option<Box<[u8]>>,
+        buffer_size: usize,
+    },
 }
 
 impl UteeParamOwned {
@@ -679,12 +696,31 @@ impl TeeUuid {
         Self::from_bytes(bytes)
     }
 
+    #[allow(clippy::missing_panics_doc)]
+    pub fn to_u64_array(self) -> [u64; 2] {
+        let bytes = self.to_bytes();
+        [
+            u64::from_le_bytes(bytes[0..8].try_into().unwrap()),
+            u64::from_le_bytes(bytes[8..16].try_into().unwrap()),
+        ]
+    }
+
     /// Converts the UUID to a 16-byte array with little-endian encoding.
     pub fn to_le_bytes(self) -> [u8; 16] {
         let mut bytes = [0u8; 16];
         bytes[0..4].copy_from_slice(&self.time_low.to_le_bytes());
         bytes[4..6].copy_from_slice(&self.time_mid.to_le_bytes());
         bytes[6..8].copy_from_slice(&self.time_hi_and_version.to_le_bytes());
+        bytes[8..16].copy_from_slice(&self.clock_seq_and_node);
+        bytes
+    }
+
+    /// Converts the UUID to a 16-byte array with big-endian encoding (RFC 4122 format).
+    pub fn to_bytes(self) -> [u8; 16] {
+        let mut bytes = [0u8; 16];
+        bytes[0..4].copy_from_slice(&self.time_low.to_be_bytes());
+        bytes[4..6].copy_from_slice(&self.time_mid.to_be_bytes());
+        bytes[6..8].copy_from_slice(&self.time_hi_and_version.to_be_bytes());
         bytes[8..16].copy_from_slice(&self.clock_seq_and_node);
         bytes
     }
@@ -815,11 +851,12 @@ pub enum TeeTimeCategory {
 }
 
 impl TeeTimeCategory {
-    pub fn try_from_usize(value: usize) -> Result<Self, Errno> {
+    /// Converts a machine-sized syscall argument into a supported time category.
+    pub fn try_from_usize(value: usize) -> Result<Self, TeeResult> {
         u32::try_from(value)
             .ok()
             .and_then(|v| Self::try_from(v).ok())
-            .ok_or(Errno::EINVAL)
+            .ok_or(TeeResult::BadParameters)
     }
 }
 
@@ -869,6 +906,7 @@ impl Default for TeeObjectInfo {
 }
 
 impl TeeObjectInfo {
+    /// Creates object metadata for an uninitialized object of the requested type and capacity.
     pub fn new(object_type: TeeObjectType, max_object_size: u32) -> Self {
         TeeObjectInfo {
             object_type,
@@ -924,10 +962,11 @@ pub enum TeeOperationMode {
 }
 
 impl TeeOperationMode {
-    pub fn try_from_usize(value: usize) -> Result<Self, Errno> {
+    /// Converts a machine-sized syscall argument into a cryptographic operation mode.
+    pub fn try_from_usize(value: usize) -> Result<Self, TeeResult> {
         u32::try_from(value)
-            .map_err(|_| Errno::EINVAL)
-            .and_then(|v| Self::try_from(v).map_err(|_| Errno::EINVAL))
+            .map_err(|_| TeeResult::BadParameters)
+            .and_then(|v| Self::try_from(v).map_err(|_| TeeResult::BadParameters))
     }
 }
 
@@ -955,10 +994,11 @@ pub enum TeePropSet {
 }
 
 impl TeePropSet {
-    pub fn try_from_usize(value: usize) -> Result<Self, Errno> {
+    /// Converts a machine-sized syscall argument into an OP-TEE property-set handle.
+    pub fn try_from_usize(value: usize) -> Result<Self, TeeResult> {
         u32::try_from(value)
-            .map_err(|_| Errno::EINVAL)
-            .and_then(|v| Self::try_from(v).map_err(|_| Errno::EINVAL))
+            .map_err(|_| TeeResult::BadParameters)
+            .and_then(|v| Self::try_from(v).map_err(|_| TeeResult::BadParameters))
     }
 }
 
@@ -977,15 +1017,17 @@ bitflags::bitflags! {
 }
 
 impl TeeMemoryAccessRights {
-    pub fn try_from_usize(value: usize) -> Result<Self, Errno> {
+    /// Converts a machine-sized syscall argument into memory-access rights.
+    pub fn try_from_usize(value: usize) -> Result<Self, TeeResult> {
         u32::try_from(value)
-            .map_err(|_| Errno::EINVAL)
-            .and_then(|v| Self::from_bits(v).ok_or(Errno::EINVAL))
+            .map_err(|_| TeeResult::BadParameters)
+            .and_then(|v| Self::from_bits(v).ok_or(TeeResult::BadParameters))
     }
 }
 
 const TEE_ALG_AES_CTR: u32 = 0x1000_0210;
 const TEE_ALG_AES_GCM: u32 = 0x4000_0810;
+pub const TEE_ALG_RSASSA_PKCS1_PSS_MGF1_SHA256: u32 = 0x7041_4930;
 const TEE_ALG_RSASSA_PKCS1_V1_5_SHA256: u32 = 0x7000_4830;
 const TEE_ALG_RSASSA_PKCS1_V1_5_SHA512: u32 = 0x7000_6830;
 const TEE_ALG_HMAC_SHA256: u32 = 0x3000_0004;
@@ -1001,6 +1043,7 @@ const TEE_ALG_ILLEGAL_VALUE: u32 = 0xefff_ffff;
 pub enum TeeAlgorithm {
     AesCtr = TEE_ALG_AES_CTR,
     AesGcm = TEE_ALG_AES_GCM,
+    RsaPssSha256 = TEE_ALG_RSASSA_PKCS1_PSS_MGF1_SHA256,
     RsaPkcs1Sha256 = TEE_ALG_RSASSA_PKCS1_V1_5_SHA256,
     RsaPkcs1Sha512 = TEE_ALG_RSASSA_PKCS1_V1_5_SHA512,
     HmacSha256 = TEE_ALG_HMAC_SHA256,
@@ -1009,10 +1052,11 @@ pub enum TeeAlgorithm {
 }
 
 impl TeeAlgorithm {
-    pub fn try_from_usize(value: usize) -> Result<Self, Errno> {
+    /// Converts a machine-sized syscall argument into a supported algorithm identifier.
+    pub fn try_from_usize(value: usize) -> Result<Self, TeeResult> {
         u32::try_from(value)
-            .map_err(|_| Errno::EINVAL)
-            .and_then(|v| Self::try_from(v).map_err(|_| Errno::EINVAL))
+            .map_err(|_| TeeResult::BadParameters)
+            .and_then(|v| Self::try_from(v).map_err(|_| TeeResult::BadParameters))
     }
 }
 
@@ -1042,9 +1086,9 @@ impl From<TeeAlgorithm> for TeeAlgorithmClass {
         match algo {
             TeeAlgorithm::AesCtr | TeeAlgorithm::AesGcm => TeeAlgorithmClass::Cipher,
             TeeAlgorithm::HmacSha256 | TeeAlgorithm::HmacSha512 => TeeAlgorithmClass::Mac,
-            TeeAlgorithm::RsaPkcs1Sha256 | TeeAlgorithm::RsaPkcs1Sha512 => {
-                TeeAlgorithmClass::AsymmetricSignature
-            }
+            TeeAlgorithm::RsaPkcs1Sha256
+            | TeeAlgorithm::RsaPkcs1Sha512
+            | TeeAlgorithm::RsaPssSha256 => TeeAlgorithmClass::AsymmetricSignature,
             _ => TeeAlgorithmClass::Unknown,
         }
     }
@@ -1146,21 +1190,6 @@ impl From<TeeResult> for u32 {
     }
 }
 
-impl From<Errno> for TeeResult {
-    fn from(err: Errno) -> Self {
-        match err {
-            Errno::ENOSYS => Self::NotSupported,
-            Errno::EINVAL | Errno::EFAULT => Self::BadParameters,
-            Errno::EPERM | Errno::EACCES => Self::AccessDenied,
-            Errno::ENOMEM => Self::OutOfMemory,
-            Errno::EEXIST => Self::AccessConflict,
-            Errno::EOVERFLOW => Self::Overflow,
-            Errno::EBUSY => Self::Busy,
-            _ => Self::GenericError,
-        }
-    }
-}
-
 const UTEE_ENTRY_FUNC_OPEN_SESSION: u32 = 0;
 const UTEE_ENTRY_FUNC_CLOSE_SESSION: u32 = 1;
 const UTEE_ENTRY_FUNC_INVOKE_COMMAND: u32 = 2;
@@ -1246,10 +1275,12 @@ pub enum LdelfSyscallRequest<Platform: litebox::platform::RawPointerProvider> {
 }
 
 impl<Platform: litebox::platform::RawPointerProvider> LdelfSyscallRequest<Platform> {
-    pub fn try_from_raw(syscall_number: usize, ctx: &PtRegs) -> Result<Self, Errno> {
-        let ctx = SyscallContext::from_pt_regs(ctx);
-        let sysnr = u32::try_from(syscall_number).map_err(|_| Errno::ENOSYS)?;
-        let dispatcher = match LdelfSyscallNr::try_from(sysnr).map_err(|_| Errno::ENOSYS)? {
+    /// Decodes a raw ldelf syscall number and register context.
+    pub fn try_from_raw(syscall_number: usize, ctx: &SyscallContext) -> Result<Self, TeeResult> {
+        let sysnr = u32::try_from(syscall_number).map_err(|_| TeeResult::NotSupported)?;
+        let dispatcher = match LdelfSyscallNr::try_from(sysnr)
+            .map_err(|_| TeeResult::NotSupported)?
+        {
             LdelfSyscallNr::Return => LdelfSyscallRequest::Return {
                 ret: ctx.syscall_arg(0),
             },
@@ -1277,12 +1308,12 @@ impl<Platform: litebox::platform::RawPointerProvider> LdelfSyscallRequest<Platfo
                 handle: Platform::RawMutPointer::from_usize(ctx.syscall_arg(2)),
             },
             LdelfSyscallNr::CloseBin => LdelfSyscallRequest::CloseBin {
-                handle: u32::try_from(ctx.syscall_arg(0)).map_err(|_| Errno::EINVAL)?,
+                handle: u32::try_from(ctx.syscall_arg(0)).map_err(|_| TeeResult::BadParameters)?,
             },
             LdelfSyscallNr::MapBin => LdelfSyscallRequest::MapBin {
                 va: Platform::RawMutPointer::from_usize(ctx.syscall_arg(0)),
                 num_bytes: ctx.syscall_arg(1),
-                handle: u32::try_from(ctx.syscall_arg(2)).map_err(|_| Errno::EINVAL)?,
+                handle: u32::try_from(ctx.syscall_arg(2)).map_err(|_| TeeResult::BadParameters)?,
                 offs: ctx.syscall_arg(3),
                 pad_begin: ctx.syscall_arg(4),
                 pad_end: ctx.syscall_arg(5),
@@ -1292,13 +1323,13 @@ impl<Platform: litebox::platform::RawPointerProvider> LdelfSyscallRequest<Platfo
                 dst: ctx.syscall_arg(0),
                 offs: ctx.syscall_arg(1),
                 num_bytes: ctx.syscall_arg(2),
-                handle: u32::try_from(ctx.syscall_arg(3)).map_err(|_| Errno::EINVAL)?,
+                handle: u32::try_from(ctx.syscall_arg(3)).map_err(|_| TeeResult::BadParameters)?,
             },
             LdelfSyscallNr::GenRndNum => LdelfSyscallRequest::GenRndNum {
                 buf: Platform::RawMutPointer::from_usize(ctx.syscall_arg(0)),
                 num_bytes: ctx.syscall_arg(1),
             },
-            _ => return Err(Errno::ENOSYS),
+            _ => return Err(TeeResult::NotSupported),
         };
 
         Ok(dispatcher)
@@ -1357,6 +1388,7 @@ pub struct LdelfArg {
 }
 
 impl LdelfArg {
+    /// Creates loader arguments for the trusted application identified by `ta_uuid`.
     pub fn new(ta_uuid: TeeUuid) -> Self {
         Self {
             uuid: ta_uuid,
@@ -1417,6 +1449,22 @@ const OPTEE_MSG_RPC_CMD_I2C_TRANSFER: u32 = 21;
 const OPTEE_MSG_RPC_CMD_RPMB_PROBE_RESET: u32 = 22;
 const OPTEE_MSG_RPC_CMD_RPMB_PROBE_NEXT: u32 = 23;
 const OPTEE_MSG_RPC_CMD_RPMB_PROBE_FRAMES: u32 = 24;
+
+/// Memory that can be shared with a non-secure user space application
+const OPTEE_RPC_SHM_TYPE_APPL: u32 = 0;
+/// Memory only shared with non-secure kernel
+const OPTEE_RPC_SHM_TYPE_KERNEL: u32 = 1;
+/// Memory shared with non-secure kernel and exported to a non-secure user
+/// space application
+const OPTEE_RPC_SHM_TYPE_GLOBAL: u32 = 2;
+
+/// OP-TEE RPC shared memory types
+#[repr(u32)]
+pub enum OpteeRpcShmType {
+    Appl = OPTEE_RPC_SHM_TYPE_APPL,
+    Kernel = OPTEE_RPC_SHM_TYPE_KERNEL,
+    Global = OPTEE_RPC_SHM_TYPE_GLOBAL,
+}
 
 /// RPC command IDs from `optee_os/core/include/optee_msg.h`
 ///
@@ -1543,6 +1591,7 @@ const OPTEE_MSG_ATTR_TYPE_TMEM_INOUT: u8 = 0xb;
 /// Meta-parameter marker of the attribute word. Set on the `OpenSession`
 /// TA-UUID and client-identity params.
 const OPTEE_MSG_ATTR_META: u64 = 1 << 8;
+const OPTEE_MSG_ATTR_NONCONTIG: u64 = 1 << 9;
 
 #[non_exhaustive]
 #[derive(Debug, PartialEq, TryFromPrimitive)]
@@ -1591,7 +1640,7 @@ impl OpteeMsgAttr {
 
     /// Returns `true` when the noncontig bit (bit 9) is set.
     pub fn noncontig(&self) -> bool {
-        self.0 & (1 << 9) != 0
+        self.0 & OPTEE_MSG_ATTR_NONCONTIG != 0
     }
 }
 
@@ -2103,6 +2152,35 @@ impl OpteeRpcArgs {
         }
     }
 
+    /// Access a TMEM output parameter with exact direction and flag validation.
+    fn get_param_tmem_output(&self, index: usize) -> Result<OpteeMsgParamTmem, OpteeSmcReturnCode> {
+        if index >= self.num_params as usize {
+            return Err(OpteeSmcReturnCode::ENotAvail);
+        }
+
+        let param = &self.params[index];
+        let tmem_output = OpteeMsgAttrType::TmemOutput as u64;
+        // The first LOAD_TA response uses contiguous TMEM to report the binary
+        // size. SHM_ALLOC may return NONCONTIG TMEM pointing to a page list.
+        if param.attr.0 != tmem_output && param.attr.0 != tmem_output | OPTEE_MSG_ATTR_NONCONTIG {
+            return Err(OpteeSmcReturnCode::EBadCmd);
+        }
+        OpteeMsgParamTmem::read_from_bytes(&param.data).map_err(|_| OpteeSmcReturnCode::EBadCmd)
+    }
+
+    /// Access an RMEM output parameter with exact direction and flag validation.
+    fn get_param_rmem_output(&self, index: usize) -> Result<OpteeMsgParamRmem, OpteeSmcReturnCode> {
+        if index >= self.num_params as usize {
+            return Err(OpteeSmcReturnCode::ENotAvail);
+        }
+
+        let param = &self.params[index];
+        if param.attr.0 != OpteeMsgAttrType::RmemOutput as u64 {
+            return Err(OpteeSmcReturnCode::EBadCmd);
+        }
+        OpteeMsgParamRmem::read_from_bytes(&param.data).map_err(|_| OpteeSmcReturnCode::EBadCmd)
+    }
+
     /// Set a value parameter by index with bounds checking against `num_params`.
     pub fn set_param_value(
         &mut self,
@@ -2113,6 +2191,34 @@ impl OpteeRpcArgs {
             Err(OpteeSmcReturnCode::ENotAvail)
         } else {
             self.params[index].data.copy_from_slice(value.as_bytes());
+            Ok(())
+        }
+    }
+
+    /// Set a parameter's attribute type by index with bounds checking against `num_params`.
+    fn set_param_attr_type(
+        &mut self,
+        index: usize,
+        attr_type: OpteeMsgAttrType,
+    ) -> Result<(), OpteeSmcReturnCode> {
+        if index >= self.num_params as usize {
+            Err(OpteeSmcReturnCode::ENotAvail)
+        } else {
+            self.params[index].attr = OpteeMsgAttr(attr_type as u64);
+            Ok(())
+        }
+    }
+
+    /// Set an rmem parameter by index with bounds checking against `num_params`.
+    fn set_param_rmem(
+        &mut self,
+        index: usize,
+        rmem: OpteeMsgParamRmem,
+    ) -> Result<(), OpteeSmcReturnCode> {
+        if index >= self.num_params as usize {
+            Err(OpteeSmcReturnCode::ENotAvail)
+        } else {
+            self.params[index].data.copy_from_slice(rmem.as_bytes());
             Ok(())
         }
     }
@@ -2131,9 +2237,158 @@ impl OpteeRpcArgs {
         }
     }
 
-    // Note: RPC does not use rmem params. Rmem requires pre-registered shared memory
-    // references from the normal-world driver, which is a main-messaging-path concept.
-    // RPC uses tmem for buffer references since OP-TEE provides physical addresses directly.
+    /// Validate a successful first LOAD_TA response and return the requested TA size.
+    pub fn load_ta_size_response(&self) -> Result<u64, OpteeSmcReturnCode> {
+        if self.cmd != OpteeRpcCommand::LoadTa
+            || self.ret != TeeResult::Success
+            || self.num_params != 2
+        {
+            return Err(OpteeSmcReturnCode::EBadCmd);
+        }
+
+        let size = self.get_param_tmem_output(1)?.size;
+        if size == 0 {
+            return Err(OpteeSmcReturnCode::EBadCmd);
+        }
+        Ok(size)
+    }
+
+    /// Validate a successful second LOAD_TA response.
+    pub fn load_ta_binary_response(
+        &self,
+        expected_shm_ref: u64,
+        expected_size: u64,
+    ) -> Result<OpteeMsgParamRmem, OpteeSmcReturnCode> {
+        if self.cmd != OpteeRpcCommand::LoadTa
+            || self.ret != TeeResult::Success
+            || self.num_params != 2
+        {
+            return Err(OpteeSmcReturnCode::EBadCmd);
+        }
+
+        let rmem = self.get_param_rmem_output(1)?;
+        if rmem.shm_ref != expected_shm_ref || rmem.offs != 0 || rmem.size != expected_size {
+            return Err(OpteeSmcReturnCode::EBadCmd);
+        }
+        Ok(rmem)
+    }
+
+    /// Validate a successful SHM_ALLOC response and return its memory reference.
+    pub fn shm_alloc_response(
+        &self,
+        requested_size: u64,
+    ) -> Result<OpteeMsgParamTmem, OpteeSmcReturnCode> {
+        if self.cmd != OpteeRpcCommand::ShmAlloc
+            || self.ret != TeeResult::Success
+            || self.num_params != 1
+        {
+            return Err(OpteeSmcReturnCode::EBadCmd);
+        }
+
+        let tmem = self.get_param_tmem_output(0)?;
+        if !self.params[0].attr.noncontig()
+            || tmem.buf_ptr == 0
+            || tmem.shm_ref == 0
+            || tmem.size < requested_size
+        {
+            return Err(OpteeSmcReturnCode::EBadCmd);
+        }
+        Ok(tmem)
+    }
+
+    /// Prepare a shared-memory allocation RPC request to be sent to normal world.
+    pub fn prepare_shm_alloc_rpc(
+        &mut self,
+        shm_type: OpteeRpcShmType,
+        size: u64,
+    ) -> Result<(), OpteeSmcReturnCode> {
+        self.cmd = OpteeRpcCommand::ShmAlloc;
+        // Match OP-TEE's get_rpc_arg(): default to failure in case normal world
+        // returns without updating the RPC result.
+        self.ret = TeeResult::GenericError;
+        self.num_params = 1;
+
+        self.set_param_attr_type(0, OpteeMsgAttrType::ValueInput)?;
+        self.set_param_value(
+            0,
+            OpteeMsgParamValue {
+                a: shm_type as u64,
+                b: size,
+                c: 8,
+            },
+        )?;
+
+        Ok(())
+    }
+
+    /// Prepare a shared-memory free RPC request to be sent to normal world.
+    pub fn prepare_shm_free_rpc(
+        &mut self,
+        shm_type: OpteeRpcShmType,
+        shm_ref: u64,
+    ) -> Result<(), OpteeSmcReturnCode> {
+        self.cmd = OpteeRpcCommand::ShmFree;
+        // Match OP-TEE's get_rpc_arg(): default to failure in case normal world
+        // returns without updating the RPC result.
+        self.ret = TeeResult::GenericError;
+        self.num_params = 1;
+
+        self.set_param_attr_type(0, OpteeMsgAttrType::ValueInput)?;
+        self.set_param_value(
+            0,
+            OpteeMsgParamValue {
+                a: shm_type as u64,
+                b: shm_ref,
+                c: 0,
+            },
+        )
+    }
+
+    /// Prepare a LOAD_TA RPC request to be sent to normal world.
+    pub fn prepare_load_ta_rpc(
+        &mut self,
+        ta_uuid: TeeUuid,
+        memref: Option<OpteeMsgParamRmem>,
+    ) -> Result<(), OpteeSmcReturnCode> {
+        self.cmd = OpteeRpcCommand::LoadTa;
+        // Match OP-TEE's get_rpc_arg(): default to failure in case normal world
+        // returns without updating the RPC result.
+        self.ret = TeeResult::GenericError;
+        self.num_params = 2;
+
+        self.set_param_attr_type(0, OpteeMsgAttrType::ValueInput)?;
+        let uuid_bytes = ta_uuid.to_u64_array();
+        self.set_param_value(
+            0,
+            OpteeMsgParamValue {
+                a: uuid_bytes[0],
+                b: uuid_bytes[1],
+                c: 0,
+            },
+        )?;
+
+        match memref {
+            None => {
+                // First LOAD_TA call: normal world returns the TA size in `tmem.size`.
+                self.set_param_attr_type(1, OpteeMsgAttrType::TmemOutput)?;
+                self.set_param_tmem(
+                    1,
+                    OpteeMsgParamTmem {
+                        buf_ptr: 0,
+                        size: 0,
+                        shm_ref: 0,
+                    },
+                )?;
+            }
+            Some(rmem) => {
+                // Second LOAD_TA call: normal world populates VTL0-owned memory.
+                self.set_param_attr_type(1, OpteeMsgAttrType::RmemOutput)?;
+                self.set_param_rmem(1, rmem)?;
+            }
+        }
+
+        Ok(())
+    }
 }
 
 /// Serialize the params portion as raw bytes into `buf`.
@@ -2216,6 +2471,18 @@ impl OpteeSmcArgs {
         }
     }
 
+    /// Set the context ID used to identify an RPC call in the preserved `args[3]` register.
+    pub fn set_rpc_context_id(&mut self, context_id: u32) {
+        self.args[3] = context_id as usize;
+    }
+
+    /// Get the context ID used to identify an RPC call from the preserved `args[3]` register.
+    pub fn get_rpc_context_id(&self) -> Result<u32, OpteeSmcReturnCode> {
+        self.args[3]
+            .try_into()
+            .map_err(|_| OpteeSmcReturnCode::EBadCmd)
+    }
+
     /// Set the return code of an OP-TEE SMC call
     pub fn set_return_code(&mut self, code: OpteeSmcReturnCode) {
         self.args[0] = code as usize;
@@ -2226,6 +2493,7 @@ impl OpteeSmcArgs {
 /// TODO: Add stuffs based on the OP-TEE driver that LVBS is using.
 const OPTEE_SMC_FUNCID_GET_OS_UUID: usize = 0x0;
 const OPTEE_SMC_FUNCID_GET_OS_REVISION: usize = 0x1;
+const OPTEE_SMC_FUNCID_RETURN_FROM_RPC: usize = 0x3;
 const OPTEE_SMC_FUNCID_CALL_WITH_ARG: usize = 0x4;
 const OPTEE_SMC_FUNCID_EXCHANGE_CAPABILITIES: usize = 0x9;
 const OPTEE_SMC_FUNCID_DISABLE_SHM_CACHE: usize = 0xa;
@@ -2240,6 +2508,7 @@ const OPTEE_SMC_FUNCID_CALLS_REVISION: usize = 0xff03;
 pub enum OpteeSmcFunction {
     GetOsUuid = OPTEE_SMC_FUNCID_GET_OS_UUID,
     GetOsRevision = OPTEE_SMC_FUNCID_GET_OS_REVISION,
+    ReturnFromRpc = OPTEE_SMC_FUNCID_RETURN_FROM_RPC,
     CallWithArg = OPTEE_SMC_FUNCID_CALL_WITH_ARG,
     ExchangeCapabilities = OPTEE_SMC_FUNCID_EXCHANGE_CAPABILITIES,
     DisableShmCache = OPTEE_SMC_FUNCID_DISABLE_SHM_CACHE,
@@ -2287,6 +2556,11 @@ pub enum OpteeSmcResult<'a> {
     CallWithArg {
         msg_args: Box<OpteeMsgArgs>,
         rpc_args: Option<Box<OpteeRpcArgs>>,
+        msg_args_phys_addr: u64,
+    },
+    ReturnFromRpc {
+        msg_args: Box<OpteeMsgArgs>,
+        rpc_args: Box<OpteeRpcArgs>,
         msg_args_phys_addr: u64,
     },
 }
@@ -2352,6 +2626,11 @@ impl From<OpteeSmcResult<'_>> for OpteeSmcArgs {
                     "OpteeSmcResult::CallWithArg cannot be converted to OpteeSmcArgs directly. Handle the incorporated OpteeMsgArgs."
                 );
             }
+            OpteeSmcResult::ReturnFromRpc { .. } => {
+                panic!(
+                    "OpteeSmcResult::ReturnFromRpc cannot be converted to OpteeSmcArgs directly. Handle the incorporated OpteeMsgArgs and OpteeRpcArgs."
+                );
+            }
         }
     }
 }
@@ -2404,27 +2683,12 @@ pub enum OpteeSmcReturnCode {
     RpcCmd = OPTEE_SMC_RETURN_RPC_CMD,
 }
 
-impl From<litebox_common_linux::vmap::PhysPointerError> for OpteeSmcReturnCode {
-    fn from(err: litebox_common_linux::vmap::PhysPointerError) -> Self {
-        use litebox_common_linux::vmap::PhysPointerError;
+impl From<litebox::mm::vmap::PhysPointerError> for OpteeSmcReturnCode {
+    fn from(err: litebox::mm::vmap::PhysPointerError) -> Self {
+        use litebox::mm::vmap::PhysPointerError;
         match err {
             PhysPointerError::AlreadyMapped(_) => OpteeSmcReturnCode::EBusy,
             _ => OpteeSmcReturnCode::EBadAddr,
-        }
-    }
-}
-
-impl From<OpteeSmcReturnCode> for litebox_common_linux::errno::Errno {
-    fn from(ret: OpteeSmcReturnCode) -> Self {
-        match ret {
-            OpteeSmcReturnCode::EBusy | OpteeSmcReturnCode::EThreadLimit => {
-                litebox_common_linux::errno::Errno::EBUSY
-            }
-            OpteeSmcReturnCode::EResume => litebox_common_linux::errno::Errno::EAGAIN,
-            OpteeSmcReturnCode::EBadAddr => litebox_common_linux::errno::Errno::EFAULT,
-            OpteeSmcReturnCode::ENomem => litebox_common_linux::errno::Errno::ENOMEM,
-            OpteeSmcReturnCode::ENotAvail => litebox_common_linux::errno::Errno::ENOENT,
-            _ => litebox_common_linux::errno::Errno::EINVAL,
         }
     }
 }
@@ -2455,11 +2719,40 @@ pub fn parse_ta_head(elf_data: &[u8]) -> Option<TaHead> {
                 return None;
             }
 
-            return TaHead::read_from_bytes(&elf_data[offset..offset + size_of::<TaHead>()]).ok();
+            let end = offset.checked_add(size_of::<TaHead>())?;
+            return TaHead::read_from_bytes(elf_data.get(offset..end)?).ok();
         }
     }
     None
 }
+
+/// `Shdr` from `optee_os/core/include/signed_hdr.h`
+#[derive(Clone, Copy, FromBytes, IntoBytes, Immutable, KnownLayout)]
+#[repr(C)]
+pub struct Shdr {
+    pub magic: u32,
+    pub img_type: u32,
+    pub img_size: u32,
+    pub algo: u32,
+    pub hash_size: u16,
+    pub sig_size: u16,
+}
+
+/// `SHDR_MAGIC` from `optee_os/core/include/signed_hdr.h`
+pub const SHDR_MAGIC: u32 = 0x4f54_5348;
+
+/// `SHDR_BOOTSTRAP_TA` from `enum shdr_img_type` in `optee_os/core/include/signed_hdr.h`.
+pub const SHDR_BOOTSTRAP_TA: u32 = 1;
+
+/// From `optee_os/core/include/signed_hdr.h`
+/// ```c
+/// struct shdr_bootstrap_ta {
+///     uint8_t uuid[sizeof(TEE_UUID)];
+///     uint32_t ta_version;
+/// };
+/// ```
+pub const SHDR_UUID_LEN: usize = size_of::<TeeUuid>();
+pub const SHDR_VERSION_LEN: usize = 4;
 
 /// Hardware Unique Key (HUK) subkey usage identifiers based on OP-TEE's `enum huk_subkey_usage`.
 #[derive(Clone, Copy)]
@@ -2485,6 +2778,14 @@ pub const HUK_SUBKEY_MAX_LEN: usize = 32;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn test_rpc_context_id_rejects_upper_bits() {
+        let mut args = OpteeSmcArgs::default();
+        args.args[3] = (u32::MAX as usize) + 1;
+        assert_eq!(args.get_rpc_context_id(), Err(OpteeSmcReturnCode::EBadCmd));
+    }
 
     #[test]
     fn test_optee_msg_args_header_size_and_layout() {
@@ -2516,6 +2817,29 @@ mod tests {
         assert_eq!(
             uuid.clock_seq_and_node,
             [0xaf, 0x63, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b]
+        );
+        assert_eq!(
+            uuid.to_u64_array(),
+            [0xe311f8e7_e0b34f38, 0x1bc5d5a5_020063af]
+        );
+        assert_eq!(TeeUuid::from_u64_array(uuid.to_u64_array()), uuid);
+    }
+
+    #[test]
+    fn test_tee_uuid_to_bytes() {
+        let uuid = TeeUuid {
+            time_low: 0x384f_b3e0,
+            time_mid: 0xe7f8,
+            time_hi_and_version: 0x11e3,
+            clock_seq_and_node: [0xaf, 0x63, 0x00, 0x02, 0xa5, 0xd5, 0xc5, 0x1b],
+        };
+
+        assert_eq!(
+            uuid.to_bytes(),
+            [
+                0x38, 0x4f, 0xb3, 0xe0, 0xe7, 0xf8, 0x11, 0xe3, 0xaf, 0x63, 0x00, 0x02, 0xa5, 0xd5,
+                0xc5, 0x1b,
+            ]
         );
     }
 

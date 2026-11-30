@@ -16,17 +16,18 @@
 
 extern crate alloc;
 
+pub mod arch;
 pub mod event;
 pub mod fd;
 pub mod fs;
 pub mod mm;
 pub mod net;
-pub mod path;
 pub mod pipes;
 pub mod platform;
 pub mod shim;
 pub mod sync;
 pub mod tls;
+pub mod user_pointers;
 
 // The core [`LiteBox`] object itself, re-exported here publicly, just to keep management of the
 // code cleaner.

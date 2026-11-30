@@ -2,8 +2,11 @@
 // Licensed under the MIT license.
 
 //! A [LiteBox platform](../litebox/platform/index.html) for running LiteBox on userland Linux.
+//!
+//! The guest shares the host process's address space, so this platform does not isolate host
+//! memory from the guest: guest code or fixed-address mappings can read or overwrite it.
 
-// Restrict this crate to only work on Linux. For now, we are restricting this to only x86/x86-64
+// Restrict this crate to only work on Linux. For now, we are restricting this to only x86-64
 // Linux, but we _may_ allow for more in the future, if we find it useful to do so.
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
@@ -16,78 +19,28 @@ use std::time::Duration;
 use std::unimplemented;
 
 use litebox::fs::OFlags;
+use litebox::mm::vmap::VmapManager;
+use litebox::platform::ImmediatelyWokenUp;
 use litebox::platform::UnblockedOrTimedOut;
 use litebox::platform::page_mgmt::{
     CowAllocationError, FixedAddressBehavior, MemoryRegionPermissions,
 };
-use litebox::platform::{ImmediatelyWokenUp, RawConstPointer as _};
 use litebox::shim::ContinueOperation;
 use litebox::utils::{ReinterpretSignedExt, ReinterpretUnsignedExt as _, TruncateExt};
-use litebox_common_linux::{MRemapFlags, MapFlags, ProtFlags, vmap::VmapManager};
+use litebox_common_linux::{MRemapFlags, MapFlags, ProtFlags};
 
 use zerocopy::{FromBytes, IntoBytes};
 
 extern crate alloc;
 
-// ---------------------------------------------------------------------------
-// TLS (`.tbss`) access helpers
-//
-// On x86_64, the ELF TLS model uses `@tpoff`; on x86 it uses `@ntpoff`.
-// At guest-host transitions we swap `fs` and `gs`, so after the swap the host TLS base
-// is in the normal segment register. Before the swap (e.g. in a signal
-// handler that fires while the guest is running), the host TLS base is
-// in the *saved* segment register (`gs` on x86_64, `fs` on x86).
-//
-// The macros below produce string literals so they can be used inside
-// `concat!()` within `core::arch::asm!()`.
-// ---------------------------------------------------------------------------
-
-/// TLS relocation suffix: `"@tpoff"` on x86_64, `"@ntpoff"` on x86.
-#[cfg(target_arch = "x86_64")]
-macro_rules! tls_suffix {
-    () => {
-        "@tpoff"
-    };
-}
-
-/// Segment register used for TLS after the fs/gs swap (normal host context).
-#[cfg(target_arch = "x86_64")]
-macro_rules! tls_seg {
-    () => {
-        "fs"
-    };
-}
-
-/// Segment register where the host TLS base is saved before the swap
-/// (signal handler context while the guest is running).
-#[cfg(target_arch = "x86_64")]
-macro_rules! saved_tls_seg {
-    () => {
-        "gs"
-    };
-}
-
-/// Full TLS memory operand for a `.tbss` variable in normal host context
-/// (after the fs/gs swap).
-///
-/// Example: `tls!("pending_host_signals")` expands to
-/// `"fs:pending_host_signals@tpoff"` on x86_64.
-macro_rules! tls {
-    ($var:literal) => {
-        concat!(tls_seg!(), ":", $var, tls_suffix!())
-    };
-}
-
-/// Full TLS memory operand for a `.tbss` variable accessed via the *saved*
-/// segment register (before the fs/gs swap, e.g. from a signal handler).
-///
-/// Example: `saved_tls!("in_guest")` expands to
-/// `"gs:in_guest@tpoff"` on x86_64.
-macro_rules! saved_tls {
-    ($var:literal) => {
-        concat!(saved_tls_seg!(), ":", $var, tls_suffix!())
-    };
-}
+mod page_mgmt;
+mod x86_64;
+use x86_64::{
+    GUEST_XSTATE, GuestXstateInit, activate_xstate, copy_signal_context, exception_callback,
+    interrupt_callback, interrupt_callback_no_xsave, run_thread_arch, saved_tls,
+    set_saved_host_tls_base, set_signal_return, signal_handler_exit_guest, switch_to_guest,
+    switch_to_guest_end, switch_to_guest_start, syscall_callback, tls,
+};
 
 /// The userland Linux platform.
 ///
@@ -95,8 +48,6 @@ macro_rules! saved_tls {
 /// traits.
 pub struct LinuxUserland {
     tun_socket_fd: std::sync::RwLock<Option<std::os::fd::OwnedFd>>,
-    /// Reserved pages that are not available for guest programs to use.
-    reserved_pages: Vec<core::ops::Range<usize>>,
     /// CoW-eligible memory regions. Maps start address of the static slice, to the info needed to
     /// re-mmap the file.
     cow_regions: std::sync::RwLock<std::collections::BTreeMap<usize, CowRegionInfo>>,
@@ -228,10 +179,8 @@ impl LinuxUserland {
             })
             .into();
 
-        let reserved_pages = Self::read_maps();
         let platform = Self {
             tun_socket_fd,
-            reserved_pages,
             cow_regions: std::sync::RwLock::new(std::collections::BTreeMap::new()),
             boot_id: std::sync::OnceLock::new(),
             stdio_is_tty: [
@@ -309,59 +258,6 @@ impl LinuxUserland {
             }
         }
         None
-    }
-
-    fn read_maps() -> alloc::vec::Vec<core::ops::Range<usize>> {
-        // TODO: this function is not guaranteed to return all allocated pages, as it may
-        // allocate more pages after the mapping file is read. Missing allocated pages may
-        // cause the program to crash when calling `mmap` or `mremap` with the `MAP_FIXED` flag later.
-        // We should either fix `mmap` to handle this error, or let global allocator call this function
-        // whenever it get more pages from the host.
-        let path = c"/proc/self/maps";
-        let fd = unsafe {
-            syscalls::syscall3(
-                syscalls::Sysno::open,
-                path.as_ptr() as usize,
-                OFlags::RDONLY.bits() as usize,
-                0,
-            )
-        };
-        let Ok(fd) = fd else {
-            return alloc::vec::Vec::new();
-        };
-        let mut buf = [0u8; 8192];
-        let mut total_read = 0;
-        while total_read < buf.len() {
-            let n = unsafe {
-                syscalls::syscall3(
-                    syscalls::Sysno::read,
-                    fd,
-                    buf.as_mut_ptr() as usize + total_read,
-                    buf.len() - total_read,
-                )
-            }
-            .expect("read failed");
-            if n == 0 {
-                break;
-            }
-            total_read += n;
-        }
-        assert!(total_read < buf.len(), "buffer too small");
-        unsafe { syscalls::syscall1(syscalls::Sysno::close, fd) }.expect("close failed");
-
-        let mut reserved_pages = alloc::vec::Vec::new();
-        let s = core::str::from_utf8(&buf[..total_read]).expect("invalid UTF-8");
-        for line in s.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() < 5 {
-                continue;
-            }
-            let range = parts[0].split('-').collect::<Vec<&str>>();
-            let start = usize::from_str_radix(range[0], 16).expect("invalid start address");
-            let end = usize::from_str_radix(range[1], 16).expect("invalid end address");
-            reserved_pages.push(start..end);
-        }
-        reserved_pages
     }
 
     #[expect(
@@ -506,7 +402,8 @@ impl LinuxUserland {
         // TODO: bpf program can be compiled offline
         let bpf_prog: BpfProgram = filter.try_into().unwrap();
 
-        seccompiler::apply_filter(&bpf_prog).unwrap();
+        // seccomp TSYNC to confine all pre-existing threads (e.g., the network worker).
+        seccompiler::apply_filter_all_threads(&bpf_prog).unwrap();
     }
 }
 
@@ -549,7 +446,7 @@ pub unsafe fn run_thread<T>(shim: T, ctx: &mut litebox_common_linux::PtRegs)
 where
     T: litebox::shim::EnterShim<ExecutionContext = litebox_common_linux::PtRegs>,
 {
-    run_thread_inner(&shim, ctx, false);
+    run_thread_inner(&shim, ctx, GuestXstateInit::Initial);
 }
 
 /// Run a guest thread using a reference to the shim.
@@ -563,7 +460,7 @@ pub unsafe fn run_thread_ref<T>(shim: &T, ctx: &mut litebox_common_linux::PtRegs
 where
     T: litebox::shim::EnterShim<ExecutionContext = litebox_common_linux::PtRegs>,
 {
-    run_thread_inner(shim, ctx, false);
+    run_thread_inner(shim, ctx, GuestXstateInit::Initial);
 }
 
 /// Re-enter a guest thread using a reference to the shim.
@@ -577,7 +474,7 @@ pub unsafe fn reenter_thread<T>(shim: &T, ctx: &mut litebox_common_linux::PtRegs
 where
     T: litebox::shim::EnterShim<ExecutionContext = litebox_common_linux::PtRegs>,
 {
-    run_thread_inner(shim, ctx, true);
+    run_thread_inner(shim, ctx, GuestXstateInit::Reenter);
 }
 
 struct ThreadContext<'a> {
@@ -588,8 +485,10 @@ struct ThreadContext<'a> {
 fn run_thread_inner(
     shim: &dyn litebox::shim::EnterShim<ExecutionContext = litebox_common_linux::PtRegs>,
     ctx: &mut litebox_common_linux::PtRegs,
-    reenter: bool,
+    xstate_init: GuestXstateInit,
 ) {
+    let reenter = matches!(xstate_init, GuestXstateInit::Reenter);
+    activate_xstate(xstate_init);
     let ctx_ptr = core::ptr::from_mut(ctx);
     let mut thread_ctx = ThreadContext { shim, ctx };
     ThreadHandle::run_with_handle(|| {
@@ -599,276 +498,87 @@ fn run_thread_inner(
     });
 }
 
-#[cfg(target_arch = "x86_64")]
-core::arch::global_asm!(
-    "
-    .section .tbss
-    .align 8
-scratch:
-    .quad 0
-host_sp:
-    .quad 0
-host_bp:
-    .quad 0
-guest_context_top:
-    .quad 0
-.globl guest_fsbase
-guest_fsbase:
-    .quad 0
-in_guest:
-    .byte 0
-.globl interrupt
-interrupt:
-    .byte 0
-    .align 4
-.globl pending_host_signals
-pending_host_signals:
-    .long 0
-    .align 8
-.globl wait_waker_addr
-wait_waker_addr:
-    .quad 0
-    "
-);
-
-#[cfg(target_arch = "x86_64")]
-fn set_guest_fsbase(value: usize) {
-    unsafe {
-        core::arch::asm! {
-            "mov fs:guest_fsbase@tpoff, {}",
-            in(reg) value,
-            options(nostack, preserves_flags)
-        }
-    }
-}
-
-#[cfg(target_arch = "x86_64")]
-fn get_guest_fsbase() -> usize {
-    let value: usize;
-    unsafe {
-        core::arch::asm! {
-            "mov {}, fs:guest_fsbase@tpoff",
-            out(reg) value,
-            options(nostack, preserves_flags)
-        }
-    }
-    value
-}
-
-/// Runs the guest thread until it terminates.
-///
-/// This saves all non-volatile register state then switches to the guest
-/// context. When the guest makes a syscall, it jumps back into the middle of
-/// this routine, at `syscall_callback`. This code then updates the guest
-/// context structure, switches back to the host stack, and calls the syscall
-/// handler.
-///
-/// When the guest thread terminates, this function returns after restoring
-/// non-volatile register state.
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "C-unwind" fn run_thread_arch(
-    thread_ctx: &mut ThreadContext,
-    ctx: *mut litebox_common_linux::PtRegs,
-    reenter: u8,
-) {
-    core::arch::naked_asm!(
-    "
-    .cfi_startproc
-    // Push all non-volatiles.
-    push rbp
-    mov rbp, rsp
-    .cfi_def_cfa rbp, 16
-    push rbx
-    push r12
-    push r13
-    push r14
-    push r15
-    push rdi // save thread context
-
-    // Save host rsp and rbp and guest context top in TLS.
-    mov fs:host_sp@tpoff, rsp
-    mov fs:host_bp@tpoff, rbp
-    lea r8, [rsi + {GUEST_CONTEXT_SIZE}]
-    mov fs:guest_context_top@tpoff, r8
-
-    // Save host fs base in gs base. This will stay set for the lifetime
-    // of this call stack.
-    rdfsbase r8
-    wrgsbase r8
-
-    // Call init_handler or reenter_handler based on reenter flag (in dl).
-    test dl, dl
-    jnz 1f
-    call {init_handler}
-    jmp .Ldone
-1:
-    call {reenter_handler}
-    jmp .Ldone
-
-    // This entry point is called from the guest when it issues a syscall
-    // instruction.
-    //
-    // At entry, the register context is the guest context with the
-    // return address in rcx. r11 is an available scratch register (it would
-    // contain rflags if the syscall instruction had actually been issued).
-    .globl syscall_callback
-syscall_callback:
-    // Clear in_guest flag. This must be the first instruction to match the
-    // expectations of `interrupt_signal_handler`.
-    mov      BYTE PTR gs:in_guest@tpoff, 0
-
-    // Restore host fs base.
-    rdfsbase r11
-    mov      gs:guest_fsbase@tpoff, r11
-    rdgsbase r11
-    wrfsbase r11
-
-    // Switch to the top of the guest context.
-    mov     r11, rsp
-    mov     rsp, fs:guest_context_top@tpoff
-
-    // TODO: save float and vector registers (xsave or fxsave)
-    // Save caller-saved registers
-    push    0x2b       // pt_regs->ss = __USER_DS
-    push    r11        // pt_regs->sp
-    pushfq             // pt_regs->eflags
-    push    0x33       // pt_regs->cs = __USER_CS
-    push    rcx        // pt_regs->ip
-    push    rax        // pt_regs->orig_ax
-
-    push    rdi         // pt_regs->di
-    push    rsi         // pt_regs->si
-    push    rdx         // pt_regs->dx
-    push    rcx         // pt_regs->cx
-    push    -38         // pt_regs->ax = ENOSYS
-    push    r8          // pt_regs->r8
-    push    r9          // pt_regs->r9
-    push    r10         // pt_regs->r10
-    push    [rsp + 88]  // pt_regs->r11 = rflags
-    push    rbx         // pt_regs->bx
-    push    rbp         // pt_regs->bp
-    push    r12         // pt_regs->r12
-    push    r13         // pt_regs->r13
-    push    r14         // pt_regs->r14
-    push    r15         // pt_regs->r15
-
-    // Restore the stack and frame pointer.
-    mov     rsp, fs:host_sp@tpoff
-    mov     rbp, fs:host_bp@tpoff
-
-    // Handle the syscall. This will jump back to the guest but
-    // will return if the thread is exiting.
-    mov rdi, [rsp] // pass thread_ctx
-    call {syscall_handler}
-    // This thread is done. Return.
-    jmp .Ldone
-
-exception_callback:
-    // Restore the stack and frame pointer.
-    mov     rsp, fs:host_sp@tpoff
-    mov     rbp, fs:host_bp@tpoff
-
-    mov rdi, [rsp] // pass thread_ctx
-    call {exception_handler}
-    jmp .Ldone
-
-interrupt_callback:
-    // Restore the stack and frame pointer.
-    mov     rsp, fs:host_sp@tpoff
-    mov     rbp, fs:host_bp@tpoff
-
-    mov rdi, [rsp] // pass thread_ctx
-    call {interrupt_handler}
-
-.Ldone:
-
-    lea  rsp, [rbp - 5*8]
-    pop  r15
-    pop  r14
-    pop  r13
-    pop  r12
-    pop  rbx
-    pop  rbp
-    .cfi_def_cfa rsp, 8
-    ret
-    .cfi_endproc
-",
-    GUEST_CONTEXT_SIZE = const core::mem::size_of::<litebox_common_linux::PtRegs>(),
-    init_handler = sym init_handler,
-    reenter_handler = sym reenter_handler,
-    syscall_handler = sym syscall_handler,
-    exception_handler = sym exception_handler,
-    interrupt_handler = sym interrupt_handler,
-    );
-}
-
-/// Switches to the provided guest context.
-///
-/// # Safety
-/// The context must be valid guest context. This can only be called if
-/// `run_thread_arch` is on the stack; after the guest exits, it will return to
-/// the interior of `run_thread_arch`.
-///
-/// Do not call this at a point where the stack needs to be unwound to run
-/// destructors.
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
-    core::arch::naked_asm!(
-        "switch_to_guest_start:",
-        // Set `in_guest` now, then check if there is a pending interrupt. If
-        // so, jump to the interrupt handler.
-        //
-        // If an interrupt arrives after the check, then the signal handler will
-        // see that the IP is between `switch_to_guest_start` and
-        // `switch_to_guest_end` and will set the `interrupt` and jump to
-        // `interrupt_callback`.
-        "mov BYTE PTR fs:in_guest@tpoff, 1",
-        "cmp BYTE PTR fs:interrupt@tpoff, 0",
-        "jne interrupt_callback",
-        // Restore guest context from ctx.
-        "mov rsp, rdi",
-        // Switch to the guest fsbase
-        "mov rdx, fs:guest_fsbase@tpoff",
-        "wrfsbase rdx",
-        "pop r15",
-        "pop r14",
-        "pop r13",
-        "pop r12",
-        "pop rbp",
-        "pop rbx",
-        "pop r11",
-        "pop r10",
-        "pop r9",
-        "pop r8",
-        "pop rax",
-        "pop rcx",
-        "pop rdx",
-        "pop rsi",
-        "pop rdi",
-        "add rsp, 8",           // skip orig_rax
-        "pop gs:scratch@tpoff", // read rip into scratch
-        "add rsp, 8",           // skip cs
-        "popfq",
-        "pop rsp",
-        "jmp gs:scratch@tpoff", // jump to the guest
-        "switch_to_guest_end:",
-    );
-}
-
-/// Non-guest threads (e.g., network workers, background tasks) should call this
-/// function at the start of their execution so the kernel only delivers
-/// `SIGALRM` / `SIGINT` to guest threads, which have the proper signal-handler
-/// context to re-enter the shim.
-fn block_guest_signals() {
+fn guest_signal_set() -> libc::sigset_t {
+    // SAFETY: `set` is initialized before use, and each signal number is valid.
     unsafe {
         let mut set: libc::sigset_t = std::mem::zeroed();
         libc::sigemptyset(&raw mut set);
         libc::sigaddset(&raw mut set, libc::SIGALRM);
         libc::sigaddset(&raw mut set, libc::SIGINT);
-        libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, std::ptr::null_mut());
+        let interrupt_signal = INTERRUPT_SIGNAL_NUMBER.load(Ordering::Relaxed);
+        if interrupt_signal != 0 {
+            libc::sigaddset(&raw mut set, interrupt_signal);
+        }
+        set
     }
+}
+
+struct GuestSignalMaskGuard {
+    previous: libc::sigset_t,
+}
+
+impl Drop for GuestSignalMaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: `previous` was populated by `pthread_sigmask` for this thread and remains valid
+        // for the lifetime of the guard.
+        let result = unsafe {
+            libc::pthread_sigmask(
+                libc::SIG_SETMASK,
+                &raw const self.previous,
+                std::ptr::null_mut(),
+            )
+        };
+        debug_assert_eq!(result, 0, "failed to restore the thread signal mask");
+    }
+}
+
+/// Runs `f` while blocking signals reserved for delivery to guest threads.
+///
+/// Threads spawned by `f` inherit the blocked mask. The calling thread's previous mask is restored
+/// when `f` returns or unwinds.
+///
+/// # Panics
+///
+/// Panics if the calling thread's signal mask cannot be changed.
+pub fn with_guest_signals_blocked<T>(f: impl FnOnce() -> T) -> T {
+    let set = guest_signal_set();
+    let mut previous = unsafe { std::mem::zeroed() };
+    // SAFETY: `set` and `previous` are valid signal sets owned by this thread.
+    let result =
+        unsafe { libc::pthread_sigmask(libc::SIG_BLOCK, &raw const set, &raw mut previous) };
+    assert_eq!(result, 0, "failed to block guest signals");
+    let _guard = GuestSignalMaskGuard { previous };
+    f()
+}
+
+/// Unblocks signals reserved for delivery to guest threads on the calling thread.
+///
+/// # Panics
+///
+/// Panics if the calling thread's signal mask cannot be changed.
+pub fn unblock_guest_signals() {
+    let set = guest_signal_set();
+    // SAFETY: `set` is a valid signal set and the null third argument means the previous mask is
+    // not requested.
+    let result =
+        unsafe { libc::pthread_sigmask(libc::SIG_UNBLOCK, &raw const set, std::ptr::null_mut()) };
+    assert_eq!(result, 0, "failed to unblock guest signals");
+}
+
+fn spawn_guest_thread<F, T>(f: F) -> std::io::Result<std::thread::JoinHandle<T>>
+where
+    F: FnOnce() -> T + Send + 'static,
+    T: Send + 'static,
+{
+    with_guest_signals_blocked(|| {
+        std::thread::Builder::new().spawn(move || {
+            // SAFETY: the child inherits guest signals blocked. GS is set to this thread's host
+            // TLS base before unblocking them, so a signal handler cannot observe the parent's TLS.
+            unsafe { set_saved_host_tls_base() };
+            unblock_guest_signals();
+            f()
+        })
+    })
 }
 
 /// Spawn a non-guest ("host") thread that automatically blocks guest interrupt
@@ -891,10 +601,7 @@ where
     F: FnOnce() -> T + Send + 'static,
     T: Send + 'static,
 {
-    std::thread::spawn(move || {
-        block_guest_signals();
-        f()
-    })
+    with_guest_signals_blocked(|| std::thread::spawn(f))
 }
 
 fn thread_start(
@@ -902,11 +609,12 @@ fn thread_start(
         dyn litebox::shim::InitThread<ExecutionContext = litebox_common_linux::PtRegs>,
     >,
     mut ctx: litebox_common_linux::PtRegs,
+    xstate_init: GuestXstateInit,
 ) {
     // Allow caller to run some code before we return to the new thread.
     let shim = init_thread.init();
 
-    run_thread_inner(shim.as_ref(), &mut ctx, false);
+    run_thread_inner(shim.as_ref(), &mut ctx, xstate_init);
     // TODO: have syscall_callback return if we need to terminate the process.
     // We should return this value to the caller so load_program can return it
     // to the user.
@@ -973,8 +681,14 @@ impl litebox::platform::ThreadProvider for LinuxUserland {
         >,
     ) -> Result<(), Self::ThreadSpawnError> {
         let ctx = ctx.clone();
+        // Inherits the calling guest's saved extended CPU state.
+        let xstate_init = GUEST_XSTATE.with_borrow(|guest| {
+            guest.as_ref().map_or(GuestXstateInit::Initial, |guest| {
+                GuestXstateInit::Inherited(guest.clone())
+            })
+        });
         // TODO: do we need to wait for the handle in the main thread?
-        let _handle = std::thread::Builder::new().spawn(move || thread_start(init_thread, ctx))?;
+        let _handle = spawn_guest_thread(move || thread_start(init_thread, ctx, xstate_init))?;
 
         Ok(())
     }
@@ -989,17 +703,12 @@ impl litebox::platform::ThreadProvider for LinuxUserland {
 
     #[cfg(debug_assertions)]
     fn run_test_thread<R>(f: impl FnOnce() -> R) -> R {
-        // Sets `gsbase = fsbase` (x86_64) or `fs = gs` (x86) on the current thread
+        // Sets `gsbase = fsbase` (x86_64) on the current thread
         // to mirror the TLS base used in guest context, so that test threads can use the
         // same TLS access code as guest threads.
         #[cfg(target_arch = "x86_64")]
         unsafe {
-            core::arch::asm!(
-                "rdfsbase {tmp}",
-                "wrgsbase {tmp}",
-                tmp = out(reg) _,
-                options(nostack, preserves_flags),
-            );
+            set_saved_host_tls_base();
         }
 
         ThreadHandle::run_with_handle(f)
@@ -1289,51 +998,6 @@ impl litebox::platform::SystemTime for SystemTime {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
-impl litebox::platform::ArchSpecificProvider for LinuxUserland {
-    // We swap gs and fs before and after a syscall, so while handling a guest
-    // syscall the guest's fs base is stored in the gs base register; the
-    // per-thread `guest_fsbase` slot holds the value that will be programmed
-    // into fs base on guest re-entry.
-    fn set_arch_specific_register(
-        &self,
-        reg: &litebox::platform::ArchSpecificRegister,
-        val: usize,
-    ) -> Result<(), litebox::platform::ArchSpecificError> {
-        match reg {
-            litebox::platform::ArchSpecificRegister::FsBase => {
-                if litebox_common_linux::arch::is_valid_user_fs_base(val) {
-                    set_guest_fsbase(val);
-                    Ok(())
-                } else {
-                    Err(litebox::platform::ArchSpecificError::RegisterUnpermittedValue)
-                }
-            }
-            litebox::platform::ArchSpecificRegister::GsBase => {
-                // GS base is used internally by this platform to hold the host
-                // TLS base across the guest/host fs-gs swap, so it is not
-                // directly programmable by the guest.
-                Err(litebox::platform::ArchSpecificError::RegisterReserved)
-            }
-            _ => Err(litebox::platform::ArchSpecificError::RegisterUnsupported),
-        }
-    }
-    fn get_arch_specific_register(
-        &self,
-        reg: &litebox::platform::ArchSpecificRegister,
-    ) -> Result<usize, litebox::platform::ArchSpecificError> {
-        match reg {
-            litebox::platform::ArchSpecificRegister::FsBase => Ok(get_guest_fsbase()),
-            litebox::platform::ArchSpecificRegister::GsBase => {
-                // See note above: gs base is reserved for host TLS on this
-                // platform and is not exposed to the guest.
-                Err(litebox::platform::ArchSpecificError::RegisterReserved)
-            }
-            _ => Err(litebox::platform::ArchSpecificError::RegisterUnsupported),
-        }
-    }
-}
-
 type UserMutPtr<T> = litebox::platform::common_providers::userspace_pointers::UserMutPtr<
     litebox::platform::common_providers::userspace_pointers::NoValidation,
     T,
@@ -1435,203 +1099,6 @@ fn futex_val2(
     }
 }
 
-fn prot_flags(flags: MemoryRegionPermissions) -> ProtFlags {
-    let mut res = ProtFlags::PROT_NONE;
-    res.set(
-        ProtFlags::PROT_READ,
-        flags.contains(MemoryRegionPermissions::READ),
-    );
-    res.set(
-        ProtFlags::PROT_WRITE,
-        flags.contains(MemoryRegionPermissions::WRITE),
-    );
-    res.set(
-        ProtFlags::PROT_EXEC,
-        flags.contains(MemoryRegionPermissions::EXEC),
-    );
-    if flags.contains(MemoryRegionPermissions::SHARED) {
-        unimplemented!()
-    }
-    res
-}
-
-impl<const ALIGN: usize> litebox::platform::PageManagementProvider<ALIGN> for LinuxUserland {
-    const TASK_ADDR_MIN: usize = 0x1_0000; // default linux config
-    #[cfg(target_arch = "x86_64")]
-    const TASK_ADDR_MAX: usize = 0x7FFF_FFFF_F000; // (1 << 47) - PAGE_SIZE;
-
-    fn allocate_pages(
-        &self,
-        suggested_range: core::ops::Range<usize>,
-        initial_permissions: MemoryRegionPermissions,
-        can_grow_down: bool,
-        populate_pages_immediately: bool,
-        fixed_address_behavior: FixedAddressBehavior,
-    ) -> Result<Self::RawMutPointer<u8>, litebox::platform::page_mgmt::AllocationError> {
-        let flags = MapFlags::MAP_PRIVATE
-            | MapFlags::MAP_ANONYMOUS
-            | match fixed_address_behavior {
-                FixedAddressBehavior::Hint => MapFlags::empty(),
-                FixedAddressBehavior::Replace => MapFlags::MAP_FIXED,
-                FixedAddressBehavior::NoReplace => MapFlags::MAP_FIXED_NOREPLACE,
-            }
-            | if can_grow_down {
-                MapFlags::MAP_GROWSDOWN
-            } else {
-                MapFlags::empty()
-            }
-            | if populate_pages_immediately {
-                MapFlags::MAP_POPULATE
-            } else {
-                MapFlags::empty()
-            };
-        let r = unsafe {
-            syscalls::syscall6(
-                {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        syscalls::Sysno::mmap
-                    }
-                },
-                suggested_range.start,
-                suggested_range.len(),
-                prot_flags(initial_permissions)
-                    .bits()
-                    .reinterpret_as_unsigned() as usize,
-                flags.bits().reinterpret_as_unsigned() as usize,
-                usize::MAX,
-                0,
-            )
-        };
-        let ptr = r.map_err(|err| match err {
-            syscalls::Errno::ENOMEM => litebox::platform::page_mgmt::AllocationError::OutOfMemory,
-            syscalls::Errno::EEXIST => {
-                assert!(matches!(
-                    fixed_address_behavior,
-                    FixedAddressBehavior::NoReplace
-                ));
-                litebox::platform::page_mgmt::AllocationError::AddressInUse
-            }
-            _ => panic!("unhandled mmap error {err}"),
-        })?;
-        Ok(UserMutPtr::from_usize(ptr))
-    }
-
-    unsafe fn deallocate_pages(
-        &self,
-        range: core::ops::Range<usize>,
-    ) -> Result<(), litebox::platform::page_mgmt::DeallocationError> {
-        let _ = unsafe { syscalls::syscall2(syscalls::Sysno::munmap, range.start, range.len()) }
-            .expect("munmap failed");
-        Ok(())
-    }
-
-    unsafe fn remap_pages(
-        &self,
-        old_range: core::ops::Range<usize>,
-        new_range: core::ops::Range<usize>,
-        _permissions: MemoryRegionPermissions,
-    ) -> Result<Self::RawMutPointer<u8>, litebox::platform::page_mgmt::RemapError> {
-        let res = unsafe {
-            syscalls::syscall5(
-                syscalls::Sysno::mremap,
-                old_range.start,
-                old_range.len(),
-                new_range.len(),
-                MRemapFlags::MREMAP_MAYMOVE.bits() as usize,
-                new_range.start,
-            )
-            .expect("mremap failed")
-        };
-        Ok(UserMutPtr::from_usize(res))
-    }
-
-    unsafe fn update_permissions(
-        &self,
-        range: core::ops::Range<usize>,
-        new_permissions: MemoryRegionPermissions,
-    ) -> Result<(), litebox::platform::page_mgmt::PermissionUpdateError> {
-        unsafe {
-            syscalls::syscall3(
-                syscalls::Sysno::mprotect,
-                range.start,
-                range.len(),
-                prot_flags(new_permissions).bits().reinterpret_as_unsigned() as usize,
-            )
-        }
-        .expect("mprotect failed");
-        Ok(())
-    }
-
-    fn reserved_pages(&self) -> impl Iterator<Item = &core::ops::Range<usize>> {
-        self.reserved_pages.iter()
-    }
-
-    fn try_allocate_cow_pages(
-        &self,
-        suggested_start: usize,
-        source_data: &'static [u8],
-        permissions: MemoryRegionPermissions,
-        fixed_address_behavior: FixedAddressBehavior,
-    ) -> Result<Self::RawMutPointer<u8>, CowAllocationError> {
-        let Some((file_path, file_offset)) = self.lookup_cow_region(source_data) else {
-            return Err(CowAllocationError::UnsupportedSourceRegion);
-        };
-        if !file_offset.is_multiple_of(ALIGN) {
-            return Err(CowAllocationError::Unaligned);
-        }
-
-        let file_path_cstr =
-            std::ffi::CString::new(file_path.as_os_str().as_encoded_bytes()).unwrap();
-        // TODO(jb): We should likely be storing pre-opened FDs, right?
-        let fd = unsafe {
-            syscalls::syscall3(
-                syscalls::Sysno::open,
-                file_path_cstr.as_ptr() as usize,
-                OFlags::RDONLY.bits() as usize,
-                0,
-            )
-        };
-        let fd = fd.expect("file should remain unchanged on host");
-
-        let mut flags = MapFlags::MAP_PRIVATE;
-        match fixed_address_behavior {
-            FixedAddressBehavior::Hint => {}
-            FixedAddressBehavior::Replace => flags |= MapFlags::MAP_FIXED,
-            FixedAddressBehavior::NoReplace => flags |= MapFlags::MAP_FIXED_NOREPLACE,
-        }
-
-        let result = unsafe {
-            syscalls::syscall6(
-                {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        syscalls::Sysno::mmap
-                    }
-                },
-                suggested_start,
-                source_data.len(),
-                prot_flags(permissions).bits().reinterpret_as_unsigned() as usize,
-                flags.bits().reinterpret_as_unsigned() as usize,
-                fd,
-                {
-                    #[cfg(target_arch = "x86_64")]
-                    {
-                        file_offset
-                    }
-                },
-            )
-        };
-
-        let _ = unsafe { syscalls::syscall1(syscalls::Sysno::close, fd) };
-
-        match result {
-            Ok(ptr) => Ok(UserMutPtr::from_usize(ptr)),
-            Err(_) => Err(CowAllocationError::InternalFailure),
-        }
-    }
-}
-
 impl litebox::platform::StdioProvider for LinuxUserland {
     fn read_from_stdin(&self, buf: &mut [u8]) -> Result<usize, litebox::platform::StdioReadError> {
         unsafe {
@@ -1678,15 +1145,6 @@ impl litebox::platform::StdioProvider for LinuxUserland {
     fn is_a_tty(&self, stream: litebox::platform::StdioStream) -> bool {
         self.stdio_is_tty[stream as usize]
     }
-}
-
-unsafe extern "C" {
-    // Defined in asm blocks above
-    fn syscall_callback() -> isize;
-    fn exception_callback();
-    fn interrupt_callback();
-    fn switch_to_guest_start();
-    fn switch_to_guest_end();
 }
 
 unsafe extern "C-unwind" fn init_handler(thread_ctx: &mut ThreadContext) {
@@ -1954,129 +1412,6 @@ fn with_signal_alt_stack<R>(f: impl FnOnce() -> R) -> R {
     f()
 }
 
-/// Called from signal handlers to fix up thread state after potentially running
-/// in the guest.
-///
-/// Restores the proper host `fsbase` so that TLS can be used. Clears `in_guest`
-/// and optionally sets `interrupt`. If `in_guest` was previously set, returns
-/// the guest context pointer (which does not necessarily have up-to-date guest
-/// register state yet).
-#[cfg(target_arch = "x86_64")]
-fn signal_handler_exit_guest(
-    _context: &libc::ucontext_t,
-    set_interrupt: bool,
-) -> Option<*mut litebox_common_linux::PtRegs> {
-    unsafe {
-        let gsbase: u64;
-        core::arch::asm! {
-            "rdgsbase {}", out(reg) gsbase
-        };
-        let is_in_guest = if gsbase == 0 {
-            false
-        } else {
-            let in_guest: u8;
-            core::arch::asm! {
-                "mov {in_guest}, BYTE PTR gs:in_guest@tpoff",
-                "mov BYTE PTR gs:in_guest@tpoff, 0",
-                in_guest = out(reg_byte) in_guest,
-                options(nostack, preserves_flags)
-            }
-            if set_interrupt {
-                core::arch::asm! {
-                    "mov BYTE PTR gs:interrupt@tpoff, 1",
-                    options(nostack, preserves_flags)
-                };
-            }
-            in_guest != 0
-        };
-        if !is_in_guest {
-            return None;
-        }
-
-        let guest_context_top: *mut litebox_common_linux::PtRegs;
-        core::arch::asm! {
-            "wrfsbase {gsbase}",
-            "mov {guest_context_top}, fs:guest_context_top@tpoff",
-            gsbase = in(reg) gsbase,
-            guest_context_top = out(reg) guest_context_top,
-            options(nostack, preserves_flags)
-        };
-        Some(guest_context_top.sub(1))
-    }
-}
-
-/// Copies register state from a Linux signal context to a LiteBox PtRegs
-/// structure.
-#[cfg(target_arch = "x86_64")]
-fn copy_signal_context(regs: &mut litebox_common_linux::PtRegs, context: &libc::ucontext_t) {
-    let litebox_common_linux::PtRegs {
-        r15,
-        r14,
-        r13,
-        r12,
-        rbp,
-        rbx,
-        r11,
-        r10,
-        r9,
-        r8,
-        rax,
-        rcx,
-        rdx,
-        rsi,
-        rdi,
-        orig_rax,
-        rip,
-        cs: _,
-        eflags,
-        rsp,
-        ss: _,
-    } = regs;
-    for (reg, sig_reg) in [
-        (r15, libc::REG_R15),
-        (r14, libc::REG_R14),
-        (r13, libc::REG_R13),
-        (r12, libc::REG_R12),
-        (rbp, libc::REG_RBP),
-        (rbx, libc::REG_RBX),
-        (r11, libc::REG_R11),
-        (r10, libc::REG_R10),
-        (r9, libc::REG_R9),
-        (r8, libc::REG_R8),
-        (rax, libc::REG_RAX),
-        (rcx, libc::REG_RCX),
-        (rdx, libc::REG_RDX),
-        (rsi, libc::REG_RSI),
-        (rdi, libc::REG_RDI),
-        (rip, libc::REG_RIP),
-        (rsp, libc::REG_RSP),
-        (eflags, libc::REG_EFL),
-    ] {
-        *reg = context.uc_mcontext.gregs[sig_reg.reinterpret_as_unsigned() as usize]
-            .reinterpret_as_unsigned()
-            .trunc();
-    }
-    *orig_rax = *rax;
-}
-
-/// Updates a Linux signal context to return to `f` with the given arguments.
-#[cfg(target_arch = "x86_64")]
-fn set_signal_return(
-    context: &mut libc::ucontext_t,
-    f: unsafe extern "C" fn(),
-    p0: isize,
-    p1: isize,
-    p2: isize,
-    p3: isize,
-) {
-    let sigctx = &mut context.uc_mcontext;
-    sigctx.gregs[libc::REG_RIP as usize] = (f as usize).reinterpret_as_signed() as i64;
-    sigctx.gregs[libc::REG_RDI as usize] = p0 as i64;
-    sigctx.gregs[libc::REG_RSI as usize] = p1 as i64;
-    sigctx.gregs[libc::REG_RDX as usize] = p2 as i64;
-    sigctx.gregs[libc::REG_RCX as usize] = p3 as i64;
-}
-
 /// Signal handler for hardware exceptions (SIGSEGV, SIGBUS, SIGFPE, SIGILL, SIGTRAP).
 unsafe extern "C" fn exception_signal_handler(
     signum: libc::c_int,
@@ -2139,7 +1474,9 @@ unsafe fn next_signal_handler(
     info: &mut libc::siginfo_t,
     context: &mut libc::ucontext_t,
 ) {
-    if signum == libc::SIGSEGV {
+    // An asynchronous `SIGSEGV` (`info.si_code <= 0`) can interrupt a fixup range.
+    // Do not interpret it as a memory fault.
+    if signum == libc::SIGSEGV && info.si_code > 0 {
         let ip: usize = {
             #[cfg(target_arch = "x86_64")]
             {
@@ -2337,7 +1674,18 @@ unsafe fn interrupt_signal_handler(
         copy_signal_context(unsafe { &mut *regs }, context);
     }
     // Cases 3 and 4: jump to interrupt handler.
-    set_signal_return(context, interrupt_callback, 0, 0, 0, 0);
+    set_signal_return(
+        context,
+        if in_switch_to_guest {
+            interrupt_callback_no_xsave
+        } else {
+            interrupt_callback
+        },
+        0,
+        0,
+        0,
+        0,
+    );
 }
 
 impl litebox::platform::CrngProvider for LinuxUserland {
@@ -2371,6 +1719,32 @@ impl litebox::platform::DerivedKeyProvider for LinuxUserland {
             }
         }
     }
+
+    fn compute_with_derived_key<E, const KEY_LEN: usize>(
+        &self,
+        root: litebox::platform::RootKey,
+        shim_kdf: fn(&[u8], litebox::platform::KDFParams) -> Result<(), E>,
+        key_context: &[u8],
+        op: fn(&[u8], litebox::platform::ComputeParams) -> Result<(), E>,
+        params: litebox::platform::ComputeParams,
+    ) -> Result<(), litebox::platform::DerivedKeyError<E>> {
+        // Only per-boot keys: the boot ID changes on every reboot.
+        if root != litebox::platform::RootKey::PerBoot {
+            return Err(litebox::platform::DerivedKeyError::UnsupportedRebootPersistentKey);
+        }
+        let Some(boot_id) = self.boot_id.get() else {
+            return Err(litebox::platform::DerivedKeyError::UnsupportedPerBootKey);
+        };
+        let mut key = [0u8; KEY_LEN];
+        shim_kdf(
+            boot_id,
+            litebox::platform::KDFParams {
+                context: key_context,
+                output: &mut key,
+            },
+        )?;
+        Ok(op(&key, params)?)
+    }
 }
 
 /// Dummy `VmapManager`.
@@ -2379,52 +1753,51 @@ impl litebox::platform::DerivedKeyProvider for LinuxUserland {
 /// We might need to emulate these functions' behaviors using virtual addresses for development or
 /// testing, or use a kernel module to provide this functionality (if needed).
 unsafe impl<const ALIGN: usize> VmapManager<ALIGN> for LinuxUserland {
-    type MapInfo = litebox_common_linux::vmap::NoopPhysPageMapInfo;
+    type MapInfo = litebox::mm::vmap::NoopPhysPageMapInfo;
 
     fn validate_unowned(
         &self,
-        _pages: &litebox_common_linux::vmap::PhysPageAddrArray<ALIGN>,
-    ) -> Result<(), litebox_common_linux::vmap::PhysPointerError> {
-        Err(litebox_common_linux::vmap::PhysPointerError::UnsupportedOperation)
+        _pages: &litebox::mm::vmap::PhysPageAddrArray<ALIGN>,
+    ) -> Result<(), litebox::mm::vmap::PhysPointerError> {
+        Err(litebox::mm::vmap::PhysPointerError::UnsupportedOperation)
     }
 
     unsafe fn protect(
         &self,
-        _pages: &litebox_common_linux::vmap::PhysPageAddrArray<ALIGN>,
-        _perms: litebox_common_linux::vmap::PhysPageMapPermissions,
-    ) -> Result<(), litebox_common_linux::vmap::PhysPointerError> {
-        Err(litebox_common_linux::vmap::PhysPointerError::UnsupportedOperation)
+        _pages: &litebox::mm::vmap::PhysPageAddrArray<ALIGN>,
+        _perms: litebox::mm::vmap::PhysPageMapPermissions,
+    ) -> Result<(), litebox::mm::vmap::PhysPointerError> {
+        Err(litebox::mm::vmap::PhysPointerError::UnsupportedOperation)
     }
 }
 
 /// Dummy `VmemPageFaultHandler`.
 ///
 /// Page faults are handled transparently by the host Linux kernel.
-/// Provided to satisfy trait bounds for `PageManager::handle_page_fault`.
-impl litebox::mm::linux::VmemPageFaultHandler for LinuxUserland {
+/// Provided to satisfy trait bounds for `MemoryManager::handle_page_fault`.
+impl litebox_common_linux::vmem::VmemPageFaultHandler for LinuxUserland {
     unsafe fn handle_page_fault(
         &self,
         _fault_addr: usize,
-        _flags: litebox::mm::linux::VmFlags,
+        _flags: litebox_common_linux::vmem::VmFlags,
         _error_code: u64,
-    ) -> Result<(), litebox::mm::linux::PageFaultError> {
+    ) -> Result<(), litebox_common_linux::vmem::PageFaultError> {
         unreachable!("host kernel handles page faults for Linux userland")
     }
 
-    fn access_error(_error_code: u64, _flags: litebox::mm::linux::VmFlags) -> bool {
+    fn access_error(_error_code: u64, _flags: litebox_common_linux::vmem::VmFlags) -> bool {
         unreachable!("host kernel handles page faults for Linux userland")
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use core::sync::atomic::AtomicU32;
+    use core::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::thread::sleep;
 
     use litebox::{fs::OFlags, platform::RawMutex};
 
     use crate::LinuxUserland;
-    use litebox::platform::PageManagementProvider;
 
     extern crate std;
 
@@ -2447,25 +1820,81 @@ mod tests {
     }
 
     #[test]
-    fn test_reserved_pages() {
-        let platform = LinuxUserland::new(None);
-        let reserved_pages: Vec<_> =
-            <LinuxUserland as PageManagementProvider<4096>>::reserved_pages(platform).collect();
+    fn asynchronous_sigsegv_does_not_trigger_exception_fixup() {
+        const CHILD_ENV: &str = "LITEBOX_ASYNC_SIGSEGV_TEST_CHILD";
 
-        // Check that the reserved pages are in order and non-overlapping
-        let mut prev = 0;
-        for page in reserved_pages {
-            assert!(page.start >= prev);
-            assert!(page.end > page.start);
-            prev = page.end;
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::asynchronous_sigsegv_does_not_trigger_exception_fixup",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success(), "subprocess failed: {status}");
+            return;
         }
+
+        unsafe {
+            let mut action: libc::sigaction = core::mem::zeroed();
+            action.sa_sigaction = libc::SIG_IGN;
+            assert_eq!(
+                libc::sigaction(libc::SIGSEGV, &raw const action, core::ptr::null_mut(),),
+                0
+            );
+        }
+        let _platform = LinuxUserland::new(None);
+
+        let target = unsafe { libc::pthread_self() };
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let sender_stop = stop.clone();
+        let sender = std::thread::spawn(move || {
+            while !sender_stop.load(Ordering::Relaxed) {
+                assert_eq!(unsafe { libc::pthread_kill(target, libc::SIGSEGV) }, 0);
+                std::thread::yield_now();
+            }
+        });
+
+        let src = vec![0x5a; 16 * 1024 * 1024];
+        let mut dst = vec![0; src.len()];
+        for _ in 0..16 {
+            assert!(unsafe {
+                litebox::mm::exception_table::memcpy_fallible(
+                    dst.as_mut_ptr(),
+                    src.as_ptr(),
+                    src.len(),
+                )
+                .is_ok()
+            });
+        }
+        stop.store(true, Ordering::Relaxed);
+        sender.join().unwrap();
+        assert_eq!(dst, src);
     }
 
     #[test]
     fn test_seccomp_filter() {
         let _platform: &LinuxUserland = LinuxUserland::new(None);
-        LinuxUserland::enable_seccomp_filter();
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let worker_barrier = barrier.clone();
+        let worker = super::spawn_host_thread(move || {
+            worker_barrier.wait();
+            worker_barrier.wait();
+            assert_seccomp_filter();
+        });
 
+        // Finish worker setup before filtering; release it only after installation.
+        barrier.wait();
+        LinuxUserland::enable_seccomp_filter();
+        barrier.wait();
+
+        assert_seccomp_filter();
+        worker.join().unwrap();
+    }
+
+    fn assert_seccomp_filter() {
         let pathname = c"/tmp/test_seccomp";
         let mkdir_res = unsafe {
             syscalls::syscall2(syscalls::Sysno::mkdir, pathname.as_ptr() as usize, 0o755)

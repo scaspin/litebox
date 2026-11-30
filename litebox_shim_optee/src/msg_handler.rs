@@ -19,14 +19,17 @@ use crate::{NormalWorldConstPtr, NormalWorldMutPtr};
 use alloc::{boxed::Box, vec::Vec};
 use core::mem::size_of;
 use hashbrown::{HashMap, HashSet};
-use litebox::{mm::linux::PAGE_SIZE, platform::RawConstPointer, utils::TruncateExt};
-use litebox_common_linux::vmap::PhysPageAddr;
+use litebox::mm::vmap::PhysPageAddr;
+use litebox::{
+    platform::{RawConstPointer, RawMutPointer},
+    utils::TruncateExt,
+};
+use litebox_common_optee::PAGE_SIZE;
 use litebox_common_optee::{
     OpteeMessageCommand, OpteeMsgArgs, OpteeMsgArgsHeader, OpteeMsgAttrType, OpteeMsgParamRmem,
-    OpteeMsgParamTmem, OpteeMsgParamValue, OpteeRpcArgs, OpteeSecureWorldCapabilities,
-    OpteeSmcArgs, OpteeSmcFunction, OpteeSmcResult, OpteeSmcReturnCode, TeeIdentity, TeeLogin,
-    TeeOrigin, TeeParamType, TeeResult, TeeUuid, UteeEntryFunc, UteeParamOwned, UteeParams,
-    optee_msg_args_total_size,
+    OpteeMsgParamTmem, OpteeRpcArgs, OpteeSecureWorldCapabilities, OpteeSmcArgs, OpteeSmcFunction,
+    OpteeSmcResult, OpteeSmcReturnCode, TeeIdentity, TeeLogin, TeeOrigin, TeeParamType, TeeResult,
+    TeeUuid, UteeEntryFunc, UteeParamOwned, UteeParams, optee_msg_args_total_size,
 };
 use once_cell::race::OnceBox;
 use zerocopy::{FromBytes, Immutable};
@@ -54,11 +57,10 @@ const OPTEE_MSG_OS_OPTEE_UUID_3: u32 = 0xa5d5_c51b;
 // We do not support notification for now
 const MAX_NOTIF_VALUE: usize = 0;
 
-/// Maximum secure-world heap copy for a single OP-TEE memref parameter.
+/// Maximum TA buffer size for a single OP-TEE memref parameter.
 ///
 /// OP-TEE OS validates memref sizes against their backing shared-memory
-/// objects, but it does not define a universal ABI maximum. OP-TEE shim
-/// copies input/inout memrefs into owned buffers, so this is a local
+/// objects, but it does not define a universal ABI maximum. This is a local
 /// resource policy to keep one normal-world request from consuming a large
 /// fraction of the default 128 MiB memory budget.
 ///
@@ -77,11 +79,11 @@ fn page_align_up(len: u64) -> Option<u64> {
 }
 
 #[inline]
-fn checked_memref_size(size: u64) -> Result<usize, OpteeSmcReturnCode> {
+pub fn checked_memref_size(size: u64) -> Result<usize, OpteeSmcReturnCode> {
     if size > MAX_SHM_MEMREF_SIZE as u64 {
         return Err(OpteeSmcReturnCode::ENomem);
     }
-    Ok(size.trunc())
+    usize::try_from(size).map_err(|_| OpteeSmcReturnCode::ENomem)
 }
 
 fn parse_optee_msg_args(
@@ -179,7 +181,8 @@ fn parse_optee_msg_args(
 /// ```
 ///
 /// Returns `(main_args, Option<rpc_args>)`.
-pub fn read_optee_msg_args_from_phys(
+pub fn read_optee_msg_args_from_phys<Platform: crate::OpteeShimPlatform>(
+    platform: &Platform,
     phys_addr: usize,
     has_rpc_arg: bool,
 ) -> Result<(Box<OpteeMsgArgs>, Option<Box<OpteeRpcArgs>>), OpteeSmcReturnCode> {
@@ -193,9 +196,10 @@ pub fn read_optee_msg_args_from_phys(
 
     let mut blob = alloc::vec![0u8; copy_size];
 
-    let blob_ptr =
-        NormalWorldConstPtr::<u8, PAGE_SIZE>::with_contiguous_pages(phys_addr, copy_size)
-            .map_err(|_| OpteeSmcReturnCode::EBadAddr)?;
+    let blob_ptr = NormalWorldConstPtr::<Platform, u8, PAGE_SIZE>::with_contiguous_pages(
+        platform, phys_addr, copy_size,
+    )
+    .map_err(|_| OpteeSmcReturnCode::EBadAddr)?;
     blob_ptr
         .read_slice_at_offset(0, &mut blob)
         .map_err(|_| OpteeSmcReturnCode::EBadAddr)?;
@@ -203,13 +207,91 @@ pub fn read_optee_msg_args_from_phys(
     parse_optee_msg_args(&blob, has_rpc_arg)
 }
 
+/// Read main and RPC arguments from an explicitly identified registered SHM view.
+#[allow(clippy::type_complexity)]
+pub fn read_optee_msg_args_from_regd_shm<Platform: litebox::mm::vmap::VmapManager<PAGE_SIZE>>(
+    platform: &Platform,
+    shm_ref: u64,
+    offset: usize,
+) -> Result<(Box<OpteeMsgArgs>, Option<Box<OpteeRpcArgs>>, u64), OpteeSmcReturnCode> {
+    let shm_info = shm_ref_map()
+        .get(shm_ref)
+        .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+    let main_max = optee_msg_args_total_size(OpteeMsgArgs::MAX_ARG_PARAM_COUNT.trunc());
+    let copy_size =
+        main_max + optee_msg_args_total_size(OpteeRpcArgs::MAX_RPC_ARG_PARAM_COUNT.trunc());
+    let mut blob = alloc::vec![0u8; copy_size];
+    shm_info.read_at(platform, offset, &mut blob)?;
+    let (msg_args, rpc_args) = parse_optee_msg_args(&blob, true)?;
+
+    let total_offset = shm_info
+        .page_offset
+        .checked_add(offset)
+        .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+    let page_index = total_offset / PAGE_SIZE;
+    let offset_in_page = total_offset % PAGE_SIZE;
+    let msg_args_phys_addr = shm_info
+        .page_addrs
+        .get(page_index)
+        .ok_or(OpteeSmcReturnCode::EBadAddr)?
+        .as_usize()
+        .checked_add(offset_in_page)
+        .ok_or(OpteeSmcReturnCode::EBadAddr)? as u64;
+
+    Ok((msg_args, rpc_args, msg_args_phys_addr))
+}
+
+/// Register a page-list-backed TMEM allocation returned by normal world.
+pub fn register_rpc_shm<Platform: litebox::mm::vmap::VmapManager<PAGE_SIZE>>(
+    platform: &Platform,
+    tmem: &OpteeMsgParamTmem,
+) -> Result<(), OpteeSmcReturnCode> {
+    checked_memref_size(tmem.size)?;
+    let pages_data_phys_addr = page_align_down(tmem.buf_ptr);
+    let page_offset = tmem
+        .buf_ptr
+        .checked_sub(pages_data_phys_addr)
+        .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+    let total_size = page_offset
+        .checked_add(tmem.size)
+        .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+    let aligned_size = page_align_up(total_size).ok_or(OpteeSmcReturnCode::EBadAddr)?;
+    shm_ref_map().register_shm(
+        platform,
+        pages_data_phys_addr,
+        page_offset,
+        tmem.size,
+        aligned_size,
+        tmem.shm_ref,
+    )
+}
+
+/// Remove a shared-memory mapping inserted for an RPC allocation.
+pub fn unregister_rpc_shm(shm_ref: u64) -> bool {
+    shm_ref_map().remove(shm_ref).is_some()
+}
+
+/// Copy bytes from a registered RPC allocation into trusted memory.
+pub fn read_rpc_shm<Platform: litebox::mm::vmap::VmapManager<PAGE_SIZE>>(
+    platform: &Platform,
+    shm_ref: u64,
+    offset: usize,
+    buffer: &mut [u8],
+) -> Result<(), OpteeSmcReturnCode> {
+    shm_ref_map()
+        .get(shm_ref)
+        .ok_or(OpteeSmcReturnCode::EBadAddr)?
+        .read_at(platform, offset, buffer)
+}
+
 /// This function handles `OpteeSmcArgs` passed from the normal world (VTL0) via an OP-TEE SMC call.
 /// It returns an `OpteeSmcResult` representing the result of the SMC call or `OpteeMsgArgs` it contains
 /// if the SMC call involves with an OP-TEE message which should be handled by
 /// `handle_optee_msg_args` or `handle_ta_request`.
-pub fn handle_optee_smc_args(
-    smc: &mut OpteeSmcArgs,
-) -> Result<OpteeSmcResult<'_>, OpteeSmcReturnCode> {
+pub fn handle_optee_smc_args<'a, Platform: crate::OpteeShimPlatform>(
+    platform: &Platform,
+    smc: &'a mut OpteeSmcArgs,
+) -> Result<OpteeSmcResult<'a>, OpteeSmcReturnCode> {
     let func_id = smc.func_id()?;
     #[cfg(debug_assertions)]
     litebox_util_log::debug!(
@@ -220,7 +302,7 @@ pub fn handle_optee_smc_args(
         OpteeSmcFunction::CallWithArg => {
             let msg_args_addr = smc.optee_msg_args_phys_addr()?;
             let msg_args_addr: usize = msg_args_addr.trunc();
-            let (msg_args, _) = read_optee_msg_args_from_phys(msg_args_addr, false)?;
+            let (msg_args, _) = read_optee_msg_args_from_phys(platform, msg_args_addr, false)?;
             Ok(OpteeSmcResult::CallWithArg {
                 msg_args,
                 rpc_args: None,
@@ -230,48 +312,25 @@ pub fn handle_optee_smc_args(
         OpteeSmcFunction::CallWithRpcArg => {
             let msg_args_addr = smc.optee_msg_args_phys_addr()?;
             let msg_args_addr: usize = msg_args_addr.trunc();
-            let (msg_args, rpc_args) = read_optee_msg_args_from_phys(msg_args_addr, true)?;
+            let (msg_args, rpc_args) =
+                read_optee_msg_args_from_phys(platform, msg_args_addr, true)?;
             Ok(OpteeSmcResult::CallWithArg {
                 msg_args,
                 rpc_args,
                 msg_args_phys_addr: msg_args_addr as u64,
             })
         }
+        OpteeSmcFunction::ReturnFromRpc => Err(OpteeSmcReturnCode::EBadCmd),
         OpteeSmcFunction::CallWithRegdArg => {
             // `OpteeMsgArgs` is located at the offset specified in args[3] within the shared memory region pointed by args[1]:args[2].
             let (shm_ref, offset) = smc.optee_regd_shm_ref_and_offset()?;
-            let shm_info = shm_ref_map()
-                .get(shm_ref)
-                .ok_or(OpteeSmcReturnCode::EBadAddr)?;
-
-            // Compute copy size from known-good upper bounds — no untrusted data involved.
-            let main_max = optee_msg_args_total_size(OpteeMsgArgs::MAX_ARG_PARAM_COUNT.trunc());
-            let copy_size =
-                main_max + optee_msg_args_total_size(OpteeRpcArgs::MAX_RPC_ARG_PARAM_COUNT.trunc());
-
-            let mut blob = alloc::vec![0u8; copy_size];
-            shm_info.read_at(offset, &mut blob)?;
-            let (msg_args, rpc_args) = parse_optee_msg_args(&blob, true)?;
-
-            // Compute the physical address of `OpteeMsgArgs`
-            let total_offset = shm_info
-                .page_offset
-                .checked_add(offset)
-                .ok_or(OpteeSmcReturnCode::EBadAddr)?;
-            let page_index = total_offset / PAGE_SIZE;
-            let offset_in_page = total_offset % PAGE_SIZE;
-            if page_index >= shm_info.page_addrs.len() {
-                return Err(OpteeSmcReturnCode::EBadAddr);
-            }
-            let msg_args_addr = shm_info.page_addrs[page_index]
-                .as_usize()
-                .checked_add(offset_in_page)
-                .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+            let (msg_args, rpc_args, msg_args_phys_addr) =
+                read_optee_msg_args_from_regd_shm(platform, shm_ref, offset)?;
 
             Ok(OpteeSmcResult::CallWithArg {
                 msg_args,
                 rpc_args,
-                msg_args_phys_addr: msg_args_addr as u64,
+                msg_args_phys_addr,
             })
         }
         OpteeSmcFunction::ExchangeCapabilities => {
@@ -328,7 +387,10 @@ pub fn handle_optee_smc_args(
 /// If an OP-TEE message involves with a TA request, it simply returns
 /// `Err(OpteeSmcReturnCode::Ok)` while expecting that the caller will handle
 /// the message with `handle_ta_request`.
-pub fn handle_optee_msg_args(msg_args: &OpteeMsgArgs) -> Result<(), OpteeSmcReturnCode> {
+pub fn handle_optee_msg_args<Platform: crate::OpteeShimPlatform>(
+    platform: &Platform,
+    msg_args: &OpteeMsgArgs,
+) -> Result<(), OpteeSmcReturnCode> {
     msg_args.validate()?;
     match msg_args.cmd {
         OpteeMessageCommand::RegisterShm => {
@@ -349,6 +411,7 @@ pub fn handle_optee_msg_args(msg_args: &OpteeMsgArgs) -> Result<(), OpteeSmcRetu
                 .ok_or(OpteeSmcReturnCode::ENomem)?;
             let aligned_size = page_align_up(size).ok_or(OpteeSmcReturnCode::ENomem)?;
             shm_ref_map().register_shm(
+                platform,
                 shm_ref_pages_data_phys_addr,
                 page_offset,
                 tmem.size,
@@ -381,11 +444,11 @@ pub fn handle_optee_msg_args(msg_args: &OpteeMsgArgs) -> Result<(), OpteeSmcRetu
     Ok(())
 }
 
-/// TA request information extracted from an OP-TEE message.
+/// A TA request, decoded from an OP-TEE message or built with [`Self::new`].
 ///
-/// In addition to standard TA information (i.e., TA UUID, session ID, command ID,
-/// and parameters), it contains shared memory information (`out_shm_info`) to
-/// write back output data to the normal world once the TA execution is done.
+/// `shm_info` holds the normal-world memory of each memref param. Loading the request
+/// into a TA entry records where the shim placed `params` in TA memory; write-back reads
+/// TA outputs only through that record.
 pub struct TaRequestInfo<const ALIGN: usize> {
     pub uuid: Option<TeeUuid>,
     pub client_identity: Option<TeeIdentity>,
@@ -393,15 +456,46 @@ pub struct TaRequestInfo<const ALIGN: usize> {
     pub entry_func: UteeEntryFunc,
     pub cmd_id: u32,
     pub params: [UteeParamOwned; UteeParamOwned::TEE_NUM_PARAMS],
-    pub out_shm_info: [Option<ShmInfo<ALIGN>>; UteeParamOwned::TEE_NUM_PARAMS],
+    pub shm_info: [Option<ShmInfo<ALIGN>>; UteeParamOwned::TEE_NUM_PARAMS],
+    /// Placement of `params` in TA memory, recorded by
+    /// [`load_ta_context`](crate::OpteeShimEntrypoints::load_ta_context); `None` until then.
+    pub(crate) ta_layout: Option<crate::TaParamLayout>,
+}
+
+impl<const ALIGN: usize> TaRequestInfo<ALIGN> {
+    /// A request without normal-world memory: no UUID, client identity, `shm_info`, or params.
+    #[must_use]
+    pub fn new(entry_func: UteeEntryFunc, session: u32, cmd_id: u32) -> Self {
+        Self {
+            uuid: None,
+            client_identity: None,
+            session,
+            entry_func,
+            cmd_id,
+            params: [const { UteeParamOwned::None }; UteeParamOwned::TEE_NUM_PARAMS],
+            shm_info: [const { None }; UteeParamOwned::TEE_NUM_PARAMS],
+            ta_layout: None,
+        }
+    }
+
+    /// Address of the TA's `UteeParams` block, once the request is loaded into a TA entry.
+    #[must_use]
+    pub fn ta_params_address(&self) -> Option<usize> {
+        self.ta_layout.map(|layout| layout.params_address)
+    }
+
+    /// `(address, len)` of the TA buffer for memref output or inout parameter `index`, once loaded.
+    #[must_use]
+    pub fn ta_memref_buffer(&self, index: usize) -> Option<(usize, usize)> {
+        self.ta_layout?.memref_buffers.get(index).copied().flatten()
+    }
 }
 
 /// This function decodes a TA request contained in `OpteeMsgArgs`.
 ///
-/// It copies the entire parameter data from the normal world shared memory into the secure world's
-/// memory to create `UteeParamOwned` structures to avoid potential data corruption during TA
-/// execution.
-pub fn decode_ta_request(
+/// Memref payload copies are deferred until their TA buffers are allocated.
+pub fn decode_ta_request<Platform: crate::OpteeShimPlatform>(
+    _platform: &Platform,
     msg_args: &OpteeMsgArgs,
 ) -> Result<TaRequestInfo<PAGE_SIZE>, OpteeSmcReturnCode> {
     let ta_entry_func: UteeEntryFunc = msg_args.cmd.try_into()?;
@@ -468,7 +562,8 @@ pub fn decode_ta_request(
         entry_func: ta_entry_func,
         cmd_id: msg_args.func,
         params: [const { UteeParamOwned::None }; UteeParamOwned::TEE_NUM_PARAMS],
-        out_shm_info: [const { None }; UteeParamOwned::TEE_NUM_PARAMS],
+        shm_info: [const { None }; UteeParamOwned::TEE_NUM_PARAMS],
+        ta_layout: None,
     };
 
     if num_params
@@ -509,47 +604,53 @@ pub fn decode_ta_request(
             }
             OpteeMsgAttrType::TmemInput => {
                 let tmem = param.get_param_tmem().ok_or(OpteeSmcReturnCode::EBadCmd)?;
-                let data_size = checked_memref_size(tmem.size)?;
                 let shm_info = get_shm_info_from_optee_msg_param_tmem(tmem)?;
-                build_memref_input(&shm_info, data_size)?
+                ta_req_info.shm_info[i] = Some(shm_info);
+                UteeParamOwned::MemrefInput { data: None }
             }
             OpteeMsgAttrType::RmemInput => {
                 let rmem = param.get_param_rmem().ok_or(OpteeSmcReturnCode::EBadCmd)?;
-                let data_size = checked_memref_size(rmem.size)?;
                 let shm_info = get_shm_info_from_optee_msg_param_rmem(rmem)?;
-                build_memref_input(&shm_info, data_size)?
+                ta_req_info.shm_info[i] = Some(shm_info);
+                UteeParamOwned::MemrefInput { data: None }
             }
             OpteeMsgAttrType::TmemOutput => {
                 let tmem = param.get_param_tmem().ok_or(OpteeSmcReturnCode::EBadCmd)?;
-                let buffer_size = checked_memref_size(tmem.size)?;
                 let shm_info = get_shm_info_from_optee_msg_param_tmem(tmem)?;
+                let buffer_size = shm_info.len();
 
-                ta_req_info.out_shm_info[i] = Some(shm_info);
+                ta_req_info.shm_info[i] = Some(shm_info);
                 UteeParamOwned::MemrefOutput { buffer_size }
             }
             OpteeMsgAttrType::RmemOutput => {
                 let rmem = param.get_param_rmem().ok_or(OpteeSmcReturnCode::EBadCmd)?;
-                let buffer_size = checked_memref_size(rmem.size)?;
                 let shm_info = get_shm_info_from_optee_msg_param_rmem(rmem)?;
+                let buffer_size = shm_info.len();
 
-                ta_req_info.out_shm_info[i] = Some(shm_info);
+                ta_req_info.shm_info[i] = Some(shm_info);
                 UteeParamOwned::MemrefOutput { buffer_size }
             }
             OpteeMsgAttrType::TmemInout => {
                 let tmem = param.get_param_tmem().ok_or(OpteeSmcReturnCode::EBadCmd)?;
-                let buffer_size = checked_memref_size(tmem.size)?;
                 let shm_info = get_shm_info_from_optee_msg_param_tmem(tmem)?;
+                let buffer_size = shm_info.len();
 
-                ta_req_info.out_shm_info[i] = Some(shm_info.clone());
-                build_memref_inout(&shm_info, buffer_size)?
+                ta_req_info.shm_info[i] = Some(shm_info);
+                UteeParamOwned::MemrefInout {
+                    data: None,
+                    buffer_size,
+                }
             }
             OpteeMsgAttrType::RmemInout => {
                 let rmem = param.get_param_rmem().ok_or(OpteeSmcReturnCode::EBadCmd)?;
-                let buffer_size = checked_memref_size(rmem.size)?;
                 let shm_info = get_shm_info_from_optee_msg_param_rmem(rmem)?;
+                let buffer_size = shm_info.len();
 
-                ta_req_info.out_shm_info[i] = Some(shm_info.clone());
-                build_memref_inout(&shm_info, buffer_size)?
+                ta_req_info.shm_info[i] = Some(shm_info);
+                UteeParamOwned::MemrefInout {
+                    data: None,
+                    buffer_size,
+                }
             }
             _ => return Err(OpteeSmcReturnCode::EBadCmd),
         };
@@ -558,109 +659,196 @@ pub fn decode_ta_request(
     Ok(ta_req_info)
 }
 
-#[inline]
-fn build_memref_input(
-    shm_info: &ShmInfo<PAGE_SIZE>,
-    data_size: usize,
-) -> Result<UteeParamOwned, OpteeSmcReturnCode> {
-    let mut data = alloc::vec![0u8; data_size];
-    shm_info.read_at(0, &mut data)?;
-    Ok(UteeParamOwned::MemrefInput { data: data.into() })
-}
-
-#[inline]
-fn build_memref_inout(
-    shm_info: &ShmInfo<PAGE_SIZE>,
-    buffer_size: usize,
-) -> Result<UteeParamOwned, OpteeSmcReturnCode> {
-    let mut buffer = alloc::vec![0u8; buffer_size];
-    shm_info.read_at(0, &mut buffer)?;
-    Ok(UteeParamOwned::MemrefInout {
-        data: buffer.into(),
-        buffer_size,
-    })
-}
-
-/// This function updates the OP-TEE message arguments for returning from the secure world to the normal world.
+/// TA outputs for [`write_back`].
 ///
-/// It writes back TA execution outputs associated with shared memory references and updates
-/// the `OpteeMsgArgs` structure to return value-based outputs.
-/// `return_code` indicates the result of an OP-TEE request and `return_origin` indicates which component
-/// generated the return code. `session_id` can be provided if this is for an OpenSession request.
-/// `ta_params` is a reference to `UteeParams` structure that stores TA's output within its memory.
-/// `ta_req_info` refers to the decoded TA request information including the normal world
-/// shared memory addresses to write back output data.
-pub fn update_optee_msg_args(
+/// Output kinds come from `request`, never from `UteeParams::types`, which a TA
+/// can rewrite.
+#[derive(Clone, Copy)]
+pub(crate) enum ParamOutputs<'a> {
+    /// TA entry: `UteeParams` and memref data are in TA memory, at the placement
+    /// recorded in the request.
+    Ta(&'a TaRequestInfo<PAGE_SIZE>),
+    /// Client PTA: values and sizes are in `params`; memref data is already in
+    /// shared memory.
+    ClientPta {
+        request: &'a TaRequestInfo<PAGE_SIZE>,
+        params: &'a UteeParams,
+    },
+}
+
+/// A validated copy of memref output data from TA memory to shared memory.
+struct MemrefCopy<'a> {
+    src: usize,
+    dst: &'a ShmInfo<PAGE_SIZE>,
+    len: usize,
+}
+
+/// Update the OP-TEE message arguments for returning from the secure world to the normal world.
+///
+/// Like OP-TEE `copy_out_param`, outputs follow the request's param types for every
+/// result, except that `TargetDead` writes back only the result. A NULL memref has
+/// neither data nor a buffer to bound, so its size is reported as is.
+///
+/// # Errors
+///
+/// Fails if a `Success` memref size exceeds its shared memory (clients may trust it),
+/// TA memory cannot be read, or a copy fails. `msg_args` is then unchanged, but memref
+/// data copied before the failure stays in shared memory.
+///
+/// # Panics
+///
+/// Panics if `request` was not loaded with
+/// [`load_ta_context`](crate::OpteeShimEntrypoints::load_ta_context), unless
+/// `return_code` is `TargetDead`.
+pub fn update_optee_msg_args<Platform: crate::OpteeShimPlatform>(
+    platform: &Platform,
     return_code: TeeResult,
     return_origin: TeeOrigin,
     session_id: Option<u32>,
-    ta_params: Option<&UteeParams>,
-    ta_req_info: Option<&TaRequestInfo<PAGE_SIZE>>,
+    request: Option<&TaRequestInfo<PAGE_SIZE>>,
     msg_args: &mut OpteeMsgArgs,
 ) -> Result<(), OpteeSmcReturnCode> {
-    msg_args.ret = return_code;
-    msg_args.ret_origin = return_origin;
+    write_back(
+        platform,
+        return_code,
+        return_origin,
+        session_id,
+        request.map(ParamOutputs::Ta),
+        msg_args,
+    )
+}
+
+/// [`update_optee_msg_args`] with explicit output sources.
+pub(crate) fn write_back<Platform: crate::OpteeShimPlatform>(
+    platform: &Platform,
+    return_code: TeeResult,
+    return_origin: TeeOrigin,
+    session_id: Option<u32>,
+    outputs: Option<ParamOutputs<'_>>,
+    msg_args: &mut OpteeMsgArgs,
+) -> Result<(), OpteeSmcReturnCode> {
+    let mut staged = *msg_args;
+    staged.ret = return_code;
+    staged.ret_origin = return_origin;
     if let Some(session_id) = session_id {
-        msg_args.session = session_id;
+        staged.session = session_id;
     }
-
-    let Some(ta_params) = ta_params else {
-        return Ok(());
-    };
-    let Some(ta_req_info) = ta_req_info else {
-        return Ok(());
-    };
-    for index in 0..UteeParams::TEE_NUM_PARAMS {
-        let param_type = ta_params
-            .get_type(index)
-            .map_err(|_| OpteeSmcReturnCode::EBadAddr)?;
-        match param_type {
-            TeeParamType::ValueOutput | TeeParamType::ValueInout => {
-                if let Ok(Some((value_a, value_b))) = ta_params.get_values(index) {
-                    msg_args.set_param_value(
-                        index,
-                        OpteeMsgParamValue {
-                            a: value_a,
-                            b: value_b,
-                            c: 0,
-                        },
-                    )?;
-                }
-            }
-            TeeParamType::MemrefOutput | TeeParamType::MemrefInout => {
-                if let Ok(Some((addr, len))) = ta_params.get_values(index) {
-                    let len = checked_memref_size(len)?;
-                    let Some(out_shm_info) = &ta_req_info.out_shm_info[index] else {
-                        continue;
-                    };
-                    if len > out_shm_info.len() {
-                        if return_code != TeeResult::ShortBuffer {
-                            return Err(OpteeSmcReturnCode::EBadAddr);
-                        }
-                        // For short-buffer returns, report the required size without copying data.
-                        msg_args.set_param_memref_size(index, len as u64)?;
-                        continue;
-                    }
-                    // Update the output size in msg_args before attempting any copy-out.
-                    msg_args.set_param_memref_size(index, len as u64)?;
-                    // SAFETY
-                    // `addr` is expected to be a valid address of a TA and `addr + len` does not
-                    // exceed the TA's memory region.
-                    let ptr = crate::UserConstPtr::<u8>::from_usize(addr.trunc());
-                    let slice = ptr
-                        .to_owned_slice(len)
-                        .ok_or(OpteeSmcReturnCode::EBadAddr)?;
-
-                    if slice.is_empty() {
-                        continue;
-                    }
-                    out_shm_info.write(slice.as_ref())?;
-                }
-            }
-            _ => {}
+    // A dead TA's memory must not be read.
+    if let Some(outputs) = outputs
+        && return_code != TeeResult::TargetDead
+    {
+        let copies = stage_outputs::<Platform>(outputs, return_code, &mut staged)?;
+        for copy in copies.iter().flatten() {
+            let src = crate::UserConstPtr::<Platform, u8>::from_usize(copy.src);
+            copy.dst.copy_from_user(platform, src, copy.len)?;
         }
     }
+    *msg_args = staged;
     Ok(())
+}
+
+/// Write the outputs into `msg_args` and return the memref copies to perform.
+///
+/// Reads TA memory for [`ParamOutputs::Ta`], so the TA must not be dead.
+fn stage_outputs<'a, Platform: crate::OpteeShimPlatform>(
+    outputs: ParamOutputs<'a>,
+    return_code: TeeResult,
+    msg_args: &mut OpteeMsgArgs,
+) -> Result<[Option<MemrefCopy<'a>>; UteeParams::TEE_NUM_PARAMS], OpteeSmcReturnCode> {
+    let mut copies = [const { None }; UteeParams::TEE_NUM_PARAMS];
+    let (request, params, layout) = match outputs {
+        ParamOutputs::Ta(request) => {
+            let layout = request
+                .ta_layout
+                .expect("request is loaded before write-back");
+            // Single fetch: the TA owns this memory.
+            let params =
+                crate::UserConstPtr::<Platform, UteeParams>::from_usize(layout.params_address)
+                    .read_at_offset(0)
+                    .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+            (request, params, Some(layout))
+        }
+        ParamOutputs::ClientPta { request, params } => (request, *params, None),
+    };
+    let wire_param_offset = if request.entry_func == UteeEntryFunc::OpenSession {
+        2
+    } else {
+        0
+    };
+    for (index, param) in request.params.iter().enumerate() {
+        let wire_index = index + wire_param_offset;
+        // For a memref, `vals[2 * index]` is a TA-written address and is ignored.
+        let (value_a, value_b) = (params.vals[2 * index], params.vals[2 * index + 1]);
+        match param {
+            UteeParamOwned::ValueOutput | UteeParamOwned::ValueInout { .. } => {
+                // `c` is preserved, as in OP-TEE `copy_out_param`.
+                let mut value = msg_args.get_param_value(wire_index)?;
+                value.a = value_a;
+                value.b = value_b;
+                msg_args.set_param_value(wire_index, value)?;
+            }
+            UteeParamOwned::MemrefOutput { .. } | UteeParamOwned::MemrefInout { .. } => {
+                let dst = request.shm_info[index]
+                    .as_ref()
+                    .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+                let fitting_len = usize::try_from(value_b)
+                    .ok()
+                    .filter(|&len| len <= dst.len());
+                if dst.is_null_memref() {
+                    // Nothing to copy, and no buffer for the size to bound.
+                } else if let Some(len) = fitting_len {
+                    if let Some(layout) = layout {
+                        // The recorded buffer bounds the read even if `request.params` changed.
+                        let (src, _) = layout.memref_buffers[index]
+                            .filter(|&(_, buf_len)| len <= buf_len)
+                            .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+                        copies[index] = Some(MemrefCopy { src, dst, len });
+                    }
+                } else if return_code == TeeResult::Success {
+                    // A client may trust a `Success` size to bound its reads.
+                    return Err(OpteeSmcReturnCode::EBadAddr);
+                }
+                msg_args.set_param_memref_size(wire_index, value_b)?;
+            }
+            UteeParamOwned::None
+            | UteeParamOwned::ValueInput { .. }
+            | UteeParamOwned::MemrefInput { .. } => {}
+        }
+    }
+    Ok(copies)
+}
+
+/// Build `UteeParams` for a client PTA from a decoded request.
+///
+/// Memref addresses are 0: the buffer is `ta_req_info.shm_info[i]`, whose
+/// length equals the memref size.
+pub(crate) fn client_pta_params(ta_req_info: &TaRequestInfo<PAGE_SIZE>) -> UteeParams {
+    let mut params = UteeParams::new();
+    for (index, param) in ta_req_info.params.iter().enumerate() {
+        let shm_len = || ta_req_info.shm_info[index].as_ref().map_or(0, ShmInfo::len) as u64;
+        let (param_type, a, b) = match param {
+            UteeParamOwned::None => (TeeParamType::None, 0, 0),
+            UteeParamOwned::ValueInput { value_a, value_b } => {
+                (TeeParamType::ValueInput, *value_a, *value_b)
+            }
+            UteeParamOwned::ValueOutput => (TeeParamType::ValueOutput, 0, 0),
+            UteeParamOwned::ValueInout { value_a, value_b } => {
+                (TeeParamType::ValueInout, *value_a, *value_b)
+            }
+            UteeParamOwned::MemrefInput { .. } => (TeeParamType::MemrefInput, 0, shm_len()),
+            UteeParamOwned::MemrefOutput { buffer_size } => {
+                (TeeParamType::MemrefOutput, 0, *buffer_size as u64)
+            }
+            UteeParamOwned::MemrefInout { buffer_size, .. } => {
+                (TeeParamType::MemrefInout, 0, *buffer_size as u64)
+            }
+        };
+        params
+            .set_type(index, param_type)
+            .expect("index is in range");
+        params.set_values(index, a, b).expect("index is in range");
+    }
+    params
 }
 
 /// A scatter-gather list of OP-TEE physical page addresses in the normal world (VTL0) to
@@ -686,11 +874,14 @@ impl ShmRefPagesData {
 /// `page_offset` indicates the page offset of the first page (i.e., `pages[0]`) which should be
 /// smaller than `ALIGN`.
 /// `len` is the byte length of the shared memory view starting at `page_offset`.
+/// `null_memref` marks a NULL memref (`OPTEE_SMC_SEC_CAP_MEMREF_NULL`). Being empty, it rejects
+/// any non-empty access even where `null_memref` is unchecked.
 #[derive(Clone)]
 pub struct ShmInfo<const ALIGN: usize> {
     page_addrs: Box<[PhysPageAddr<ALIGN>]>,
     page_offset: usize,
     len: usize,
+    null_memref: bool,
 }
 
 impl<const ALIGN: usize> ShmInfo<ALIGN> {
@@ -715,37 +906,134 @@ impl<const ALIGN: usize> ShmInfo<ALIGN> {
             page_addrs,
             page_offset,
             len,
+            null_memref: false,
         })
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn is_null_memref(&self) -> bool {
+        self.null_memref
+    }
+
+    pub(crate) fn len(&self) -> usize {
         self.len
     }
 
     /// Read into `buffer` from the normal-world shared memory pages referenced by `self`,
     /// starting at byte `offset` within the view.
     /// Returns `EBadAddr` if the requested range is not entirely within the view.
-    fn read_at(&self, offset: usize, buffer: &mut [u8]) -> Result<(), OpteeSmcReturnCode> {
+    fn read_at<Platform: litebox::mm::vmap::VmapManager<ALIGN>>(
+        &self,
+        platform: &Platform,
+        offset: usize,
+        buffer: &mut [u8],
+    ) -> Result<(), OpteeSmcReturnCode> {
         if offset
             .checked_add(buffer.len())
             .is_none_or(|end| end > self.len)
         {
             return Err(OpteeSmcReturnCode::EBadAddr);
         }
-        let ptr = NormalWorldConstPtr::<u8, ALIGN>::new(&self.page_addrs, self.page_offset)?;
+        if buffer.is_empty() {
+            return Ok(());
+        }
+        let ptr = NormalWorldConstPtr::<Platform, u8, ALIGN>::new(
+            platform,
+            &self.page_addrs,
+            self.page_offset,
+        )?;
         ptr.read_slice_at_offset(offset, buffer)?;
         Ok(())
     }
 
-    /// Write `buffer` to the normal-world shared memory pages referenced by `self`,
-    /// starting at the beginning of the view.
-    /// Returns `EBadAddr` if `buffer` does not fit within the view.
-    fn write(&self, buffer: &[u8]) -> Result<(), OpteeSmcReturnCode> {
-        if buffer.len() > self.len {
+    /// Write `data` to the normal-world shared memory pages referenced by `self`,
+    /// starting at byte `offset` within the view.
+    /// Returns `EBadAddr` if the requested range is not entirely within the view.
+    pub(super) fn write_at<Platform: litebox::mm::vmap::VmapManager<ALIGN>>(
+        &self,
+        platform: &Platform,
+        offset: usize,
+        data: &[u8],
+    ) -> Result<(), OpteeSmcReturnCode> {
+        if offset
+            .checked_add(data.len())
+            .is_none_or(|end| end > self.len)
+        {
             return Err(OpteeSmcReturnCode::EBadAddr);
         }
-        let ptr = NormalWorldMutPtr::<u8, ALIGN>::new(&self.page_addrs, self.page_offset)?;
-        ptr.write_slice_at_offset(0, buffer)?;
+        if data.is_empty() {
+            return Ok(());
+        }
+        let ptr = NormalWorldMutPtr::<Platform, u8, ALIGN>::new(
+            platform,
+            &self.page_addrs,
+            self.page_offset,
+        )?;
+        ptr.write_slice_at_offset(offset, data)?;
+        Ok(())
+    }
+
+    /// Copy from this normal-world shared memory into TA userspace.
+    pub(crate) fn copy_to_user<Platform>(
+        &self,
+        platform: &Platform,
+        dst: crate::UserMutPtr<Platform, u8>,
+        len: usize,
+    ) -> Result<(), OpteeSmcReturnCode>
+    where
+        Platform: crate::OpteeShimPlatform + litebox::mm::vmap::VmapManager<ALIGN>,
+    {
+        if len > self.len {
+            return Err(OpteeSmcReturnCode::EBadAddr);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let mut offset = 0;
+        let mut buffer = [0u8; PAGE_SIZE];
+        while offset < len {
+            let chunk_len = (len - offset).min(buffer.len());
+            self.read_at(platform, offset, &mut buffer[..chunk_len])?;
+            dst.copy_from_slice(offset, &buffer[..chunk_len])
+                .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+            offset += chunk_len;
+        }
+        Ok(())
+    }
+
+    /// Copy from TA userspace into this normal-world shared memory.
+    fn copy_from_user<Platform>(
+        &self,
+        platform: &Platform,
+        src: crate::UserConstPtr<Platform, u8>,
+        len: usize,
+    ) -> Result<(), OpteeSmcReturnCode>
+    where
+        Platform: crate::OpteeShimPlatform + litebox::mm::vmap::VmapManager<ALIGN>,
+    {
+        if len > self.len {
+            return Err(OpteeSmcReturnCode::EBadAddr);
+        }
+        if len == 0 {
+            return Ok(());
+        }
+        let ptr = NormalWorldMutPtr::<Platform, u8, ALIGN>::new(
+            platform,
+            &self.page_addrs,
+            self.page_offset,
+        )?;
+        let mut offset = 0;
+        while offset < len {
+            let chunk_len = (len - offset).min(PAGE_SIZE);
+            let address = src
+                .as_usize()
+                .checked_add(offset)
+                .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+            let chunk = crate::UserConstPtr::<Platform, u8>::from_usize(address)
+                .to_owned_slice(chunk_len)
+                .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+            ptr.write_slice_at_offset(offset, &chunk)?;
+            offset += chunk_len;
+        }
         Ok(())
     }
 }
@@ -759,13 +1047,13 @@ struct ShmRefMap<const ALIGN: usize> {
 }
 
 impl<const ALIGN: usize> ShmRefMap<ALIGN> {
-    pub fn new() -> Self {
+    fn new() -> Self {
         Self {
             inner: spin::mutex::SpinMutex::new(HashMap::new()),
         }
     }
 
-    pub fn insert(&self, shm_ref: u64, info: ShmInfo<ALIGN>) -> Result<(), OpteeSmcReturnCode> {
+    fn insert(&self, shm_ref: u64, info: ShmInfo<ALIGN>) -> Result<(), OpteeSmcReturnCode> {
         let mut guard = self.inner.lock();
         if guard.contains_key(&shm_ref) {
             Err(OpteeSmcReturnCode::ENotAvail)
@@ -777,12 +1065,12 @@ impl<const ALIGN: usize> ShmRefMap<ALIGN> {
         }
     }
 
-    pub fn remove(&self, shm_ref: u64) -> Option<ShmInfo<ALIGN>> {
+    fn remove(&self, shm_ref: u64) -> Option<ShmInfo<ALIGN>> {
         let mut guard = self.inner.lock();
         guard.remove(&shm_ref)
     }
 
-    pub fn get(&self, shm_ref: u64) -> Option<ShmInfo<ALIGN>> {
+    fn get(&self, shm_ref: u64) -> Option<ShmInfo<ALIGN>> {
         let guard = self.inner.lock();
         guard.get(&shm_ref).cloned()
     }
@@ -797,8 +1085,9 @@ impl<const ALIGN: usize> ShmRefMap<ALIGN> {
     /// `aligned_size` indicates the page-aligned size of the shared memory region to register
     /// (i.e., `page_align_up(page_offset + size)`) and determines how many physical pages are
     /// walked from the [`ShmRefPagesData`] list.
-    pub fn register_shm(
+    fn register_shm<Platform: litebox::mm::vmap::VmapManager<ALIGN>>(
         &self,
+        platform: &Platform,
         shm_ref_pages_data_phys_addr: u64,
         page_offset: u64,
         size: u64,
@@ -822,8 +1111,10 @@ impl<const ALIGN: usize> ShmRefMap<ALIGN> {
                 return Err(OpteeSmcReturnCode::EBadAddr);
             }
             visited_pages_data.insert(cur_addr);
-            let cur_ptr = NormalWorldConstPtr::<ShmRefPagesData, ALIGN>::with_usize(cur_addr)
-                .map_err(|_| OpteeSmcReturnCode::EBadAddr)?;
+            let cur_ptr = NormalWorldConstPtr::<Platform, ShmRefPagesData, ALIGN>::with_usize(
+                platform, cur_addr,
+            )
+            .map_err(|_| OpteeSmcReturnCode::EBadAddr)?;
             let pages_data = cur_ptr
                 .read_at_offset(0)
                 .map_err(|_| OpteeSmcReturnCode::EBadAddr)?;
@@ -858,6 +1149,26 @@ impl<const ALIGN: usize> ShmRefMap<ALIGN> {
     }
 }
 
+/// Serialize RPC arguments immediately after the main message in registered shared memory.
+pub fn write_rpc_args_to_regd_shm<Platform: litebox::mm::vmap::VmapManager<PAGE_SIZE>>(
+    platform: &Platform,
+    shm_ref: u64,
+    msg_args_offset: usize,
+    msg_args_num_params: u32,
+    rpc_args: &OpteeRpcArgs,
+) -> Result<(), OpteeSmcReturnCode> {
+    let shm_info = shm_ref_map()
+        .get(shm_ref)
+        .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+    let rpc_args_offset = msg_args_offset
+        .checked_add(optee_msg_args_total_size(msg_args_num_params))
+        .ok_or(OpteeSmcReturnCode::EBadAddr)?;
+    let rpc_args_size = optee_msg_args_total_size(rpc_args.num_params);
+    let mut blob = alloc::vec![0u8; rpc_args_size];
+    rpc_args.serialize(&mut blob)?;
+    shm_info.write_at(platform, rpc_args_offset, &blob)
+}
+
 fn shm_ref_map() -> &'static ShmRefMap<PAGE_SIZE> {
     static SHM_REF_MAP: OnceBox<ShmRefMap<PAGE_SIZE>> = OnceBox::new();
     SHM_REF_MAP.get_or_init(|| Box::new(ShmRefMap::new()))
@@ -872,12 +1183,17 @@ fn get_shm_info_from_optee_msg_param_tmem(
     tmem: OpteeMsgParamTmem,
 ) -> Result<ShmInfo<PAGE_SIZE>, OpteeSmcReturnCode> {
     if tmem.buf_ptr == 0 {
-        // NULL buffer - create empty ShmInfo
-        return ShmInfo::new(Box::new([]), 0, 0);
+        // The client's size is ignored, like OP-TEE OS `set_tmem_param()`.
+        return Ok(ShmInfo {
+            page_addrs: Box::new([]),
+            page_offset: 0,
+            len: 0,
+            null_memref: true,
+        });
     }
 
     let phys_addr = tmem.buf_ptr;
-    let size: usize = tmem.size.trunc();
+    let size = checked_memref_size(tmem.size)?;
 
     // Calculate page-aligned address and offset
     let phys_addr_usize: usize = phys_addr.trunc();
@@ -912,22 +1228,26 @@ fn get_shm_info_from_optee_msg_param_tmem(
 fn get_shm_info_from_optee_msg_param_rmem(
     rmem: OpteeMsgParamRmem,
 ) -> Result<ShmInfo<PAGE_SIZE>, OpteeSmcReturnCode> {
+    let size = checked_memref_size(rmem.size)?;
     let Some(shm_info) = shm_ref_map().get(rmem.shm_ref) else {
         return Err(OpteeSmcReturnCode::ENotAvail);
     };
     let page_offset = shm_info.page_offset;
     let rmem_offs: usize = rmem.offs.trunc();
     let view_end = rmem_offs
-        .checked_add(rmem.size.trunc())
+        .checked_add(size)
         .ok_or(OpteeSmcReturnCode::EBadAddr)?;
     if view_end > shm_info.len() {
         return Err(OpteeSmcReturnCode::EBadAddr);
+    }
+    if size == 0 {
+        return ShmInfo::new(Box::new([]), 0, 0);
     }
     let start = page_offset
         .checked_add(rmem_offs)
         .ok_or(OpteeSmcReturnCode::EBadAddr)?;
     let end = start
-        .checked_add(rmem.size.trunc())
+        .checked_add(size)
         .ok_or(OpteeSmcReturnCode::EBadAddr)?;
     let start_page_index = start / PAGE_SIZE;
     let end_page_index = end.div_ceil(PAGE_SIZE);
@@ -936,9 +1256,226 @@ fn get_shm_info_from_optee_msg_param_rmem(
     }
     let mut page_addrs = Vec::with_capacity(end_page_index - start_page_index);
     page_addrs.extend_from_slice(&shm_info.page_addrs[start_page_index..end_page_index]);
-    ShmInfo::new(
-        page_addrs.into_boxed_slice(),
-        start % PAGE_SIZE,
-        rmem.size.trunc(),
-    )
+    ShmInfo::new(page_addrs.into_boxed_slice(), start % PAGE_SIZE, size)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use litebox_common_optee::{OpteeMsgAttr, UteeParamsTypes};
+    use litebox_platform_linux_userland::LinuxUserland as Platform;
+    use zerocopy::IntoBytes;
+
+    /// An unmapped TA address: any read of it faults.
+    const UNMAPPED: usize = 0x8;
+
+    fn platform() -> &'static Platform {
+        crate::syscalls::tests::shim_builder().build().platform()
+    }
+
+    /// Raw `optee_msg_param`: the attribute word, then the 24-byte payload.
+    fn wire(attr: OpteeMsgAttrType, payload: [u64; 3]) -> [u64; 4] {
+        [attr as u64, payload[0], payload[1], payload[2]]
+    }
+
+    fn msg_args(cmd: OpteeMessageCommand, params: &[[u64; 4]]) -> OpteeMsgArgs {
+        let header = OpteeMsgArgsHeader {
+            cmd: cmd as u32,
+            func: 0,
+            session: 0,
+            cancel_id: 0,
+            pad: 0,
+            ret: 0,
+            ret_origin: 0,
+            num_params: u32::try_from(params.len()).unwrap(),
+        };
+        OpteeMsgArgs::from_header_and_raw_params(&header, params.as_flattened().as_bytes()).unwrap()
+    }
+
+    fn to_bytes(msg_args: &OpteeMsgArgs) -> Vec<u8> {
+        let mut blob = alloc::vec![0u8; optee_msg_args_total_size(msg_args.num_params)];
+        msg_args.serialize(&mut blob).unwrap();
+        blob
+    }
+
+    /// Mirrors `TaStack::init` for non-NULL memrefs: records a placement where only
+    /// memref output/inout params get a buffer, `(memref_address, buffer_size)`.
+    fn record_placement(
+        request: &mut TaRequestInfo<PAGE_SIZE>,
+        params_address: usize,
+        memref_address: usize,
+    ) {
+        let memref_buffers = core::array::from_fn(|i| match request.params[i] {
+            UteeParamOwned::MemrefOutput { buffer_size }
+            | UteeParamOwned::MemrefInout { buffer_size, .. } => {
+                Some((memref_address, buffer_size))
+            }
+            _ => None,
+        });
+        request.ta_layout = Some(crate::TaParamLayout {
+            params_address,
+            memref_buffers,
+        });
+    }
+
+    #[test]
+    fn writeback_ignores_ta_written_types_and_addresses() {
+        let platform = platform();
+        let meta = u64::read_from_bytes(OpteeMsgAttr::META_VALUE_INPUT.as_bytes()).unwrap();
+        let wire_params = [
+            [meta, 0x1111, 0x2222, 0],
+            // Client identity with login `TEE_LOGIN_PUBLIC`.
+            [meta, 0, 0, 0],
+            wire(OpteeMsgAttrType::ValueInout, [1, 2, 0x33]),
+            wire(OpteeMsgAttrType::TmemOutput, [0x10_0000, 0x40, 0xabc]),
+            wire(OpteeMsgAttrType::ValueInput, [4, 5, 6]),
+            wire(OpteeMsgAttrType::None, [7, 8, 9]),
+        ];
+        let original = msg_args(OpteeMessageCommand::OpenSession, &wire_params);
+        let mut request = decode_ta_request(platform, &original).unwrap();
+        let mut expected_params = wire_params;
+        expected_params[2] = wire(OpteeMsgAttrType::ValueInout, [0xa0, 0xb0, 0x33]);
+        expected_params[3] = wire(OpteeMsgAttrType::TmemOutput, [0x10_0000, 0, 0xabc]);
+        let mut expected = msg_args(OpteeMessageCommand::OpenSession, &expected_params);
+        expected.ret = TeeResult::Success;
+        expected.ret_origin = TeeOrigin::TrustedApp;
+        expected.session = 42;
+        // The memref at TA index 1 has TA-written address 0xa1 and size 0. Its
+        // zero-length copy is staged, but `ShmInfo::copy_from_user` returns early
+        // for it, so shared memory (unmappable in userland) is never touched.
+        let mut params = UteeParams {
+            vals: [0xa0, 0xb0, 0xa1, 0, 0xa2, 0xb2, 0xa3, 0xb3],
+            ..UteeParams::new()
+        };
+
+        // All value outputs, all memref outputs, and all invalid.
+        for types in [0x2222_u64, 0x6666, 0xffff] {
+            params.types = UteeParamsTypes::read_from_bytes(types.as_bytes()).unwrap();
+            let params_address = core::ptr::from_ref(&params).expose_provenance();
+            record_placement(&mut request, params_address, UNMAPPED);
+            let mut msg_args = original;
+            update_optee_msg_args(
+                platform,
+                TeeResult::Success,
+                TeeOrigin::TrustedApp,
+                Some(42),
+                Some(&request),
+                &mut msg_args,
+            )
+            .unwrap_or_else(|e| panic!("types {types:#x}: {e:?}"));
+            assert_eq!(to_bytes(&msg_args), to_bytes(&expected), "types {types:#x}");
+        }
+
+        // Size 0x10 stages a copy from the recorded buffer, not from 0xa1.
+        params.vals[3] = 0x10;
+        let params_address = core::ptr::from_ref(&params).expose_provenance();
+        record_placement(&mut request, params_address, UNMAPPED);
+        let outputs = ParamOutputs::Ta(&request);
+        let copies =
+            stage_outputs::<Platform>(outputs, TeeResult::Success, &mut { original }).unwrap();
+        let copy = copies[1].as_ref().expect("memref output 1 is staged");
+        assert_eq!((copy.src, copy.len), (UNMAPPED, 0x10));
+        assert!(core::ptr::eq(
+            copy.dst,
+            request.shm_info[1].as_ref().unwrap()
+        ));
+
+        // A recorded buffer smaller than the size is rejected.
+        request.ta_layout = Some(crate::TaParamLayout {
+            params_address,
+            memref_buffers: [None, Some((UNMAPPED, 0xf)), None, None],
+        });
+        let outputs = ParamOutputs::Ta(&request);
+        assert!(matches!(
+            stage_outputs::<Platform>(outputs, TeeResult::Success, &mut { original }),
+            Err(OpteeSmcReturnCode::EBadAddr)
+        ));
+    }
+
+    #[test]
+    fn target_dead_writes_header_only() {
+        let platform = platform();
+        let original = msg_args(
+            OpteeMessageCommand::InvokeCommand,
+            &[
+                wire(OpteeMsgAttrType::ValueOutput, [1, 2, 3]),
+                wire(OpteeMsgAttrType::TmemOutput, [0x10_0000, 0x40, 0xabc]),
+            ],
+        );
+        let mut request = decode_ta_request(platform, &original).unwrap();
+        // Any read of the dead TA's memory fails.
+        record_placement(&mut request, UNMAPPED, UNMAPPED);
+        let mut expected = original;
+        expected.ret = TeeResult::TargetDead;
+        expected.ret_origin = TeeOrigin::Tee;
+
+        let mut msg_args = original;
+        update_optee_msg_args(
+            platform,
+            TeeResult::TargetDead,
+            TeeOrigin::Tee,
+            None,
+            Some(&request),
+            &mut msg_args,
+        )
+        .unwrap();
+        assert_eq!(to_bytes(&msg_args), to_bytes(&expected));
+    }
+
+    /// NULL TMEMs of any size reach the TA as NULL buffers of size 0, unlike a
+    /// zero-sized TMEM with a buffer. Their output sizes are returned as is, even
+    /// on `Success`, without a TA buffer.
+    #[test]
+    fn null_tmem() {
+        let task = crate::syscalls::tests::init_platform();
+        let platform = task.global.platform;
+        let original = msg_args(
+            OpteeMessageCommand::InvokeCommand,
+            &[
+                wire(OpteeMsgAttrType::TmemInput, [0, u64::MAX, 0]),
+                wire(OpteeMsgAttrType::TmemOutput, [0, u64::MAX, 0]),
+                wire(OpteeMsgAttrType::TmemInout, [0, u64::MAX, 0]),
+                wire(OpteeMsgAttrType::TmemInput, [PAGE_SIZE as u64, 0, 0]),
+            ],
+        );
+        let mut request = decode_ta_request(platform, &original).unwrap();
+
+        let mut stack = crate::loader::ta_stack::allocate_stack(&task, None).unwrap();
+        let layout = stack
+            .init(platform, &request.params, &request.shm_info)
+            .unwrap();
+        let ptr = crate::UserMutPtr::<Platform, UteeParams>::from_usize(layout.params_address);
+        let mut params = ptr.read_at_offset(0).unwrap();
+        assert!(params.has_types([
+            TeeParamType::MemrefInput,
+            TeeParamType::MemrefOutput,
+            TeeParamType::MemrefInout,
+            TeeParamType::MemrefInput,
+        ]));
+        for index in 0..3 {
+            assert_eq!(params.get_values(index), Ok(Some((0, 0))));
+        }
+        let (address, len) = params.get_values(3).unwrap().unwrap();
+        assert_ne!(address, 0, "a zero-sized TMEM with a buffer is not NULL");
+        assert_eq!(len, 0);
+        assert_eq!(layout.memref_buffers, [None; UteeParams::TEE_NUM_PARAMS]);
+
+        // The TA leaves the output size at 0 and reports an oversized inout size.
+        let size = MAX_SHM_MEMREF_SIZE as u64 + 1;
+        params.set_values(2, 0, size).unwrap();
+        ptr.write_at_offset(0, params).unwrap();
+        request.ta_layout = Some(layout);
+        let mut msg_args = original;
+        update_optee_msg_args(
+            platform,
+            TeeResult::Success,
+            TeeOrigin::TrustedApp,
+            None,
+            Some(&request),
+            &mut msg_args,
+        )
+        .unwrap();
+        assert_eq!(msg_args.get_param_tmem(1).unwrap().size, 0);
+        assert_eq!(msg_args.get_param_tmem(2).unwrap().size, size);
+    }
 }

@@ -6,8 +6,9 @@
 use crate::Task;
 use aes::{
     Aes128, Aes192, Aes256,
-    cipher::{NewCipher, StreamCipher, generic_array::GenericArray},
+    cipher::{KeyIvInit, StreamCipher, generic_array::GenericArray},
 };
+use alloc::boxed::Box;
 use ctr::Ctr128BE;
 use litebox::platform::RawMutPointer;
 use litebox_common_optee::{
@@ -17,14 +18,14 @@ use litebox_common_optee::{
 
 use crate::{Cipher, TeeCrypState, TeeObj, UserMutPtr};
 
-impl Task {
+impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
     pub(crate) fn sys_cryp_state_alloc(
         &self,
         algo: TeeAlgorithm,
         mode: TeeOperationMode,
         key1: TeeObjHandle,
         key2: TeeObjHandle,
-        state: UserMutPtr<TeeCrypStateHandle>,
+        state: UserMutPtr<Platform, TeeCrypStateHandle>,
     ) -> Result<(), TeeResult> {
         let tee_cryp_state_map = &self.tee_cryp_state_map;
         let tee_obj_map = &self.tee_obj_map;
@@ -64,10 +65,13 @@ impl Task {
             },
         );
 
-        let handle = tee_cryp_state_map.allocate(&cryp_state);
-        state
-            .write_at_offset(0, handle)
-            .ok_or(TeeResult::BadParameters)?;
+        let handle = tee_cryp_state_map
+            .allocate(&cryp_state)
+            .ok_or(TeeResult::OutOfMemory)?;
+        if state.write_at_offset(0, handle).is_none() {
+            tee_cryp_state_map.remove(handle);
+            return Err(TeeResult::BadParameters);
+        }
 
         if key1 != TeeObjHandle::NULL {
             tee_obj_map.set_busy(key1, true);
@@ -131,7 +135,7 @@ impl Task {
                 #[cfg(not(debug_assertions))]
                 return Err(TeeResult::NotSupported);
             };
-            tee_cryp_state_map.set_cipher(state, &cipher)?;
+            tee_cryp_state_map.set_cipher(state, cipher)?;
             Ok(())
         } else {
             Err(TeeResult::BadParameters)
@@ -210,7 +214,7 @@ impl Task {
     pub(crate) fn sys_cryp_obj_get_info(
         &self,
         obj: TeeObjHandle,
-        info: UserMutPtr<TeeObjectInfo>,
+        info: UserMutPtr<Platform, TeeObjectInfo>,
     ) -> Result<(), TeeResult> {
         let tee_obj_map = &self.tee_obj_map;
         if tee_obj_map.exists(obj) {
@@ -226,11 +230,13 @@ impl Task {
         &self,
         typ: TeeObjectType,
         max_size: u32,
-        obj: UserMutPtr<TeeObjHandle>,
+        obj: UserMutPtr<Platform, TeeObjHandle>,
     ) -> Result<(), TeeResult> {
         let tee_obj_map = &self.tee_obj_map;
         let tee_obj = TeeObj::new(typ, max_size);
-        let handle = tee_obj_map.allocate(&tee_obj);
+        let handle = tee_obj_map
+            .allocate(&tee_obj)
+            .ok_or(TeeResult::OutOfMemory)?;
         if let Some(()) = obj.write_at_offset(0, handle) {
             Ok(())
         } else {
@@ -273,7 +279,7 @@ impl Task {
         if !tee_obj_map.exists(obj) {
             return Err(TeeResult::BadState);
         }
-        tee_obj_map.populate(obj, attrs)
+        tee_obj_map.populate::<Platform>(obj, attrs)
     }
 
     pub(crate) fn sys_cryp_obj_copy(
@@ -307,7 +313,7 @@ impl Task {
     #[allow(clippy::unnecessary_wraps)]
     pub(crate) fn sys_cryp_random_number_generate(&self, buf: &mut [u8]) -> Result<(), TeeResult> {
         if !buf.is_empty() {
-            <crate::Platform as litebox::platform::CrngProvider>::fill_bytes_crng(
+            <Platform as litebox::platform::CrngProvider>::fill_bytes_crng(
                 self.global.platform,
                 buf,
             );
@@ -316,8 +322,8 @@ impl Task {
     }
 }
 
-fn create_cipher(algo: TeeAlgorithm, key: &[u8], iv: &[u8]) -> Option<Cipher> {
-    match algo {
+fn create_cipher(algo: TeeAlgorithm, key: &[u8], iv: &[u8]) -> Option<Box<Cipher>> {
+    let cipher = match algo {
         TeeAlgorithm::AesCtr if iv.len() != 16 => None,
         TeeAlgorithm::AesCtr => match key.len() {
             16 => Some(Cipher::Aes128Ctr(Ctr128BE::<Aes128>::new(
@@ -335,5 +341,6 @@ fn create_cipher(algo: TeeAlgorithm, key: &[u8], iv: &[u8]) -> Option<Cipher> {
             _ => None,
         },
         _ => None,
-    }
+    };
+    cipher.map(Box::new)
 }

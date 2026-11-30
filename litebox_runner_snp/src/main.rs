@@ -34,9 +34,7 @@ impl log::Log for HostLogger {
 static HOST_LOGGER: HostLogger = HostLogger;
 
 type Platform = litebox_platform_linux_kernel::host::snp::snp_impl::SnpLinuxKernel;
-type DefaultFS = litebox::fs::resolver::Resolver<Platform, litebox::fs::composer::Composer>;
-
-type Shim = litebox_shim_linux::LinuxShim<Platform, DefaultFS>;
+type Shim = litebox_shim_linux::LinuxShim<Platform>;
 
 // FUTURE: eliminate this entirely (ideal).
 static SHIM: once_cell::race::OnceBox<Shim> = once_cell::race::OnceBox::new();
@@ -57,12 +55,12 @@ pub extern "C" fn page_fault_handler(pt_regs: &mut litebox_common_linux::PtRegs)
     let shim = SHIM.get().expect("initialized");
 
     match unsafe {
-        shim.page_manager()
+        shim.memory_manager()
             .handle_page_fault(addr.trunc(), code as u64)
     } {
         Ok(()) => (),
         Err(e) => {
-            if let litebox::mm::linux::PageFaultError::AccessError(_) = e {
+            if let litebox_common_linux::vmem::PageFaultError::AccessError(_) = e {
                 // Try to recover from page faults in kernel mode using the exception table.
                 // This handles fallible memory operations like memcpy_fallible.
                 // Only check the exception table for kernel-space addresses (high canonical addresses).
@@ -148,7 +146,7 @@ pub extern "C" fn sandbox_process_init(
 ) -> ! {
     let pgd = litebox_platform_linux_kernel::arch::PhysAddr::new_truncate(
         litebox_platform_linux_kernel::arch::instructions::cr3()
-            & !(litebox::mm::linux::PAGE_SIZE as u64 - 1),
+            & !(litebox_common_linux::PAGE_SIZE as u64 - 1),
     );
     let platform = litebox_platform_linux_kernel::host::snp::snp_impl::SnpLinuxKernel::new(pgd);
     #[cfg(debug_assertions)]
@@ -228,15 +226,17 @@ pub extern "C" fn sandbox_process_init(
             };
             litebox::fs::overlay::Overlay::new(
                 litebox,
-                litebox::fs::in_mem::InMem::<Platform>::new_initialized([(
-                    "/tmp",
-                    litebox::fs::in_mem::InitialNode::Directory {
-                        mode: litebox::fs::Mode::RWXU
-                            | litebox::fs::Mode::RWXG
-                            | litebox::fs::Mode::RWXO,
-                        owner: litebox::fs::UserInfo::ROOT,
-                    },
-                )]),
+                litebox::fs::in_mem::InMem::<Platform>::new_initialized(
+                    litebox_shim_linux::default_fs_entries().chain([(
+                        "/tmp",
+                        litebox::fs::in_mem::InitialNode::Directory {
+                            mode: litebox::fs::Mode::RWXU
+                                | litebox::fs::Mode::RWXG
+                                | litebox::fs::Mode::RWXO,
+                            owner: litebox::fs::UserInfo::ROOT,
+                        },
+                    )]),
+                ),
                 nine_p,
                 allocators.next(),
             )

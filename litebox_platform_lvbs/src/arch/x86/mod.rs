@@ -7,6 +7,7 @@ pub mod interrupts;
 pub mod ioport;
 pub mod mm;
 pub mod msr;
+pub mod spec_ctrl;
 pub mod timer;
 
 pub(crate) use x86_64::{
@@ -95,7 +96,7 @@ pub fn write_kernel_gsbase_msr(addr: VirtAddr) {
 ///
 /// Panics if CPUID does not advertise NX support.
 #[cfg(target_arch = "x86_64")]
-pub fn enable_dep() {
+pub(crate) fn enable_dep() {
     // CPUID.80000001h:EDX bit 20 = NX support
     let ext_features = cpuid_count(0x8000_0001, 0);
     assert!(
@@ -109,6 +110,15 @@ pub fn enable_dep() {
             efer | x86_64::registers::model_specific::EferFlags::NO_EXECUTE_ENABLE,
         );
     }
+}
+
+/// Enable supervisor write protection (`CR0.WP`) on the current CPU.
+#[cfg(target_arch = "x86_64")]
+pub(crate) fn enable_write_protect() {
+    use x86_64::registers::control::{Cr0, Cr0Flags};
+    // Safety: setting WP only restricts ring-0 writes to read-only pages; it
+    // does not alter translation or any other CR0 state.
+    unsafe { Cr0::update(|cr0| cr0.insert(Cr0Flags::WRITE_PROTECT)) };
 }
 
 /// Enable Supervisor Mode Execution/Access Prevention (SMEP & SMAP).
@@ -139,5 +149,30 @@ pub fn enable_smep_smap() {
     cr4.insert(x86_64::registers::control::Cr4Flags::SUPERVISOR_MODE_ACCESS_PREVENTION);
     unsafe {
         x86_64::registers::control::Cr4::write(cr4);
+    }
+}
+
+/// Enable User-Mode Instruction Prevention (UMIP), if supported.
+///
+/// Blocks `SGDT`/`SIDT`/`SLDT`/`SMSW`/`STR` in user mode (`#GP`).
+/// If unsupported, only the BSP (`is_bsp`) logs a warning.
+#[cfg(target_arch = "x86_64")]
+pub fn enable_umip(is_bsp: bool) {
+    // CPUID.07h:ECX bit 2 = UMIP
+    let structured_features = cpuid_count(0x07, 0);
+    if structured_features.ecx & (1 << 2) == 0 {
+        if is_bsp {
+            litebox_util_log::warn!("CPU does not support UMIP; leaving it disabled");
+        }
+        return;
+    }
+
+    // Safety: CPUID confirmed support, so the bit is not reserved. `update`
+    // preserves all other CR4 bits. UMIP only adds #GP for the instructions
+    // above at CPL > 0; it does not affect paging or kernel execution.
+    unsafe {
+        x86_64::registers::control::Cr4::update(|cr4| {
+            cr4.insert(x86_64::registers::control::Cr4Flags::USER_MODE_INSTRUCTION_PREVENTION);
+        });
     }
 }

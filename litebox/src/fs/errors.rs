@@ -1,20 +1,20 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-//! Possible errors from [`FileSystem`]
+//! Possible errors from [`Resolver`]
 
 #[expect(
     unused_imports,
     reason = "used for doc string links to work out, but not for code"
 )]
-use super::FileSystem;
+use super::resolver::Resolver;
 
 use thiserror::Error;
 
 // XXX(jayb): We probably need to introduce a notion of `Stale` to many/most of these errors, in
 // order to more correctly support network-attached file systems.
 
-/// Possible errors from [`FileSystem::open`]
+/// Possible errors from [`Resolver::open`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum OpenError {
@@ -34,12 +34,12 @@ pub enum OpenError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::close`]
+/// Possible errors from [`Resolver::close`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum CloseError {}
 
-/// Possible errors from [`FileSystem::read`]
+/// Possible errors from [`Resolver::read`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ReadError {
@@ -53,7 +53,7 @@ pub enum ReadError {
     Io,
 }
 
-/// Possible errors from [`FileSystem::write`]
+/// Possible errors from [`Resolver::write`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum WriteError {
@@ -67,7 +67,7 @@ pub enum WriteError {
     Io,
 }
 
-/// Possible errors from [`FileSystem::seek`]
+/// Possible errors from [`Resolver::seek`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum SeekError {
@@ -79,11 +79,13 @@ pub enum SeekError {
     InvalidOffset,
     #[error("non-seekable file")]
     NonSeekable,
+    #[error("file descriptor is not open for seeking")]
+    NotOpenForSeeking,
     #[error("I/O error")]
     Io,
 }
 
-/// Possible errors from [`FileSystem::truncate`]
+/// Possible errors from [`Resolver::truncate`]
 #[derive(Error, Debug)]
 pub enum TruncateError {
     #[error("fd has been closed already")]
@@ -92,13 +94,15 @@ pub enum TruncateError {
     IsDirectory,
     #[error("file is not opened for writing")]
     NotForWriting,
+    #[error("file descriptor is not open for writing")]
+    NotOpenForWriting,
     #[error("file descriptor points to a terminal device")]
     IsTerminalDevice,
     #[error("I/O error")]
     Io,
 }
 
-/// Possible errors from [`FileSystem::chmod`]
+/// Possible errors from [`Resolver::chmod`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ChmodError {
@@ -109,13 +113,15 @@ pub enum ChmodError {
     NotTheOwner,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
+    #[error("the named file is a symbolic link")]
+    IsSymlink,
     #[error("I/O error")]
     Io,
     #[error(transparent)]
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::chown`]
+/// Possible errors from [`Resolver::chown`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ChownError {
@@ -126,13 +132,15 @@ pub enum ChownError {
     NotTheOwner,
     #[error("the named file resides on a read-only filesystem")]
     ReadOnlyFileSystem,
+    #[error("the named file is a symbolic link")]
+    IsSymlink,
     #[error("I/O error")]
     Io,
     #[error(transparent)]
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::unlink`]
+/// Possible errors from [`Resolver::unlink`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum UnlinkError {
@@ -148,7 +156,7 @@ pub enum UnlinkError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::mkdir`]
+/// Possible errors from [`Resolver::mkdir`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum MkdirError {
@@ -164,7 +172,7 @@ pub enum MkdirError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::rmdir`]
+/// Possible errors from [`Resolver::rmdir`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum RmdirError {
@@ -186,7 +194,7 @@ pub enum RmdirError {
     PathError(#[from] PathError),
 }
 
-/// Possible errors from [`FileSystem::read_dir`]
+/// Possible errors from [`Resolver::read_dir`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum ReadDirError {
@@ -194,11 +202,13 @@ pub enum ReadDirError {
     ClosedFd,
     #[error("fd does not point to a directory")]
     NotADirectory,
+    #[error("file descriptor is not open for reading")]
+    NotOpenForReading,
     #[error("I/O error")]
     Io,
 }
 
-/// Possible errors from [`FileSystem::file_status`]
+/// Possible errors from [`Resolver::file_status`]
 #[non_exhaustive]
 #[derive(Error, Debug)]
 pub enum FileStatusError {
@@ -223,25 +233,16 @@ pub enum WalkError {
 /// Possible errors in any file-system function due to path errors.
 #[derive(Error, Debug)]
 pub enum PathError {
+    #[error("too many symbolic links encountered")]
+    TooManySymlinks,
     #[error("no such file or directory")]
     NoSuchFileOrDirectory,
     #[error("one of the directories in pathname did not allow search permission")]
-    NoSearchPerms {
-        #[cfg(debug_assertions)]
-        dir: alloc::string::String,
-        #[cfg(debug_assertions)]
-        perms: crate::fs::Mode,
-    },
+    NoSearchPerms,
     #[error("invalid characters, not permitted by underlying file system")]
     InvalidPathname,
     #[error("a directory component in pathname does not exist or is a dangling symbolic link")]
     MissingComponent,
     #[error("a component used as a directory in pathname is not, in fact, a directory")]
     ComponentNotADirectory,
-}
-
-impl From<crate::path::ConversionError> for PathError {
-    fn from(_value: crate::path::ConversionError) -> Self {
-        Self::InvalidPathname
-    }
 }

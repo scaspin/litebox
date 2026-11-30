@@ -2,12 +2,25 @@
 // Licensed under the MIT license.
 
 use crate::syscalls::Cleanup;
-use crate::{Platform, Task, UserMutPtr};
-use litebox::mm::linux::PAGE_SIZE;
+use crate::{TaBin, Task, UserMutPtr};
 use litebox::platform::page_mgmt::PageManagementProvider;
 use litebox::platform::{RawConstPointer, RawMutPointer};
-use litebox_common_linux::{MapFlags, ProtFlags};
+use litebox_common_linux::{MapFlags, ProtFlags, errno::Errno};
+use litebox_common_optee::PAGE_SIZE;
 use litebox_common_optee::{LdelfMapFlags, TeeResult, TeeUuid};
+
+fn tee_result_from_errno(err: Errno) -> TeeResult {
+    match err {
+        Errno::ENOSYS => TeeResult::NotSupported,
+        Errno::EINVAL | Errno::EFAULT => TeeResult::BadParameters,
+        Errno::EPERM | Errno::EACCES => TeeResult::AccessDenied,
+        Errno::ENOMEM => TeeResult::OutOfMemory,
+        Errno::EEXIST => TeeResult::AccessConflict,
+        Errno::EOVERFLOW => TeeResult::Overflow,
+        Errno::EBUSY => TeeResult::Busy,
+        _ => TeeResult::GenericError,
+    }
+}
 
 #[inline]
 fn align_down(addr: usize, align: usize) -> usize {
@@ -22,14 +35,14 @@ fn align_down(addr: usize, align: usize) -> usize {
 /// and ownership of the mapping has been transferred to the caller, call
 /// `disarm()` to suppress the unmap.
 #[must_use = "MmapGuard unmaps on drop unless disarm() is called; bind it"]
-struct MmapGuard<'a> {
-    task: &'a Task,
-    addr: UserMutPtr<u8>,
+struct MmapGuard<'a, Platform: crate::OpteeShimPlatform> {
+    task: &'a Task<Platform>,
+    addr: UserMutPtr<Platform, u8>,
     len: usize,
 }
 
-impl<'a> MmapGuard<'a> {
-    fn new(task: &'a Task, addr: UserMutPtr<u8>, len: usize) -> Self {
+impl<'a, Platform: crate::OpteeShimPlatform> MmapGuard<'a, Platform> {
+    fn new(task: &'a Task<Platform>, addr: UserMutPtr<Platform, u8>, len: usize) -> Self {
         Self { task, addr, len }
     }
 
@@ -38,13 +51,13 @@ impl<'a> MmapGuard<'a> {
     }
 }
 
-impl Drop for MmapGuard<'_> {
+impl<Platform: crate::OpteeShimPlatform> Drop for MmapGuard<'_, Platform> {
     fn drop(&mut self) {
         let _ = self.task.sys_munmap(self.addr, self.len);
     }
 }
 
-impl Task {
+impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
     #[inline]
     fn checked_map_len(
         num_bytes: usize,
@@ -127,7 +140,7 @@ impl Task {
 
         if self
             .global
-            .pm
+            .mm
             .mappings()
             .iter()
             .any(|(range, _flags)| pads.overlaps(range))
@@ -207,7 +220,7 @@ impl Task {
 
         let addr = self
             .sys_mmap(va, map_len, ProtFlags::PROT_READ_WRITE, flags, -1, 0)
-            .map_err(TeeResult::from)?;
+            .map_err(tee_result_from_errno)?;
         let guard = MmapGuard::new(self, addr, map_len);
 
         let usable_start_addr = addr
@@ -230,7 +243,7 @@ impl Task {
             .ok_or(TeeResult::BadParameters)?;
         if pad_end_start_addr < map_end_addr {
             let _ = self.sys_munmap(
-                UserMutPtr::from_usize(pad_end_start_addr),
+                UserMutPtr::<Platform, _>::from_usize(pad_end_start_addr),
                 map_end_addr - pad_end_start_addr,
             );
         }
@@ -244,7 +257,11 @@ impl Task {
     }
 
     /// OP-TEE's syscall to open a TA binary.
-    pub fn sys_open_bin(&self, ta_uuid: TeeUuid, handle: UserMutPtr<u32>) -> Result<(), TeeResult> {
+    pub fn sys_open_bin(
+        &self,
+        ta_uuid: TeeUuid,
+        handle: UserMutPtr<Platform, u32>,
+    ) -> Result<(), TeeResult> {
         #[cfg(debug_assertions)]
         litebox_util_log::debug!(
             ta_uuid:? = ta_uuid,
@@ -252,11 +269,24 @@ impl Task {
             "sys_open_bin"
         );
 
-        if self.global.get_ta_bin(&ta_uuid).is_none() {
-            return Err(TeeResult::ItemNotFound);
+        // The TA being loaded resolves only to the image `load_ldelf` measured.
+        let ta_bin = if ta_uuid == self.ta_app_id {
+            self.ta_elf.borrow().is_some().then_some(TaBin::Loading)
+        } else {
+            self.global
+                .embedded_ta_uuid_map
+                .get(&ta_uuid)
+                .map(|ta| TaBin::Embedded(ta.elf))
         }
-        let new_handle = self.ta_handle_map.insert(ta_uuid);
-        let _ = handle.write_at_offset(0, new_handle);
+        .ok_or(TeeResult::ItemNotFound)?;
+        let new_handle = self
+            .ta_handle_map
+            .insert(ta_bin)
+            .ok_or(TeeResult::OutOfMemory)?;
+        if handle.write_at_offset(0, new_handle).is_none() {
+            self.ta_handle_map.remove(new_handle);
+            return Err(TeeResult::AccessDenied);
+        }
 
         Ok(())
     }
@@ -266,10 +296,9 @@ impl Task {
         #[cfg(debug_assertions)]
         litebox_util_log::debug!(handle:% = handle; "sys_close_bin");
 
-        if self.ta_handle_map.get(handle).is_none() {
+        if self.ta_handle_map.remove(handle).is_none() {
             Err(TeeResult::BadParameters)
         } else {
-            self.ta_handle_map.remove(handle);
             Ok(())
         }
     }
@@ -278,7 +307,7 @@ impl Task {
     #[allow(clippy::too_many_arguments)]
     pub fn sys_map_bin(
         &self,
-        va: UserMutPtr<usize>,
+        va: UserMutPtr<Platform, usize>,
         num_bytes: usize,
         handle: u32,
         offs: usize,
@@ -318,9 +347,10 @@ impl Task {
             return Err(TeeResult::AccessConflict);
         }
 
-        if self.ta_handle_map.get(handle).is_none() {
-            return Err(TeeResult::BadParameters);
-        }
+        let ta_bin = self
+            .ta_handle_map
+            .get(handle)
+            .ok_or(TeeResult::BadParameters)?;
 
         if flags.contains(LdelfMapFlags::LDELF_MAP_FLAG_SHAREABLE)
             && flags.contains(LdelfMapFlags::LDELF_MAP_FLAG_WRITEABLE)
@@ -348,25 +378,26 @@ impl Task {
         // covers the segments that follow. Neither is mapped, so every segment's
         // `pad_end` overlaps the rest of the image and only the last has none.
         let (map_len, map_pad_begin_len, trampoline_relative_page_range) = if addr == 0 {
-            // The call that establishes the load address is the one that must
-            // also keep the trampoline pages: it has padding and an executable
-            // segment, unlike the bare one-page map `ldelf` makes to read the
-            // ELF header. Only the first such call counts, so that the pages
-            // already kept stay tracked.
+            // The call that establishes the TA's load address is the one that
+            // must also keep the trampoline pages: it maps the TA being loaded
+            // and has padding and an executable segment, unlike the bare
+            // one-page map `ldelf` makes to read the ELF header. Only the first
+            // such call counts, so that the pages already kept stay tracked.
             //
             // TODO: consider a reliable solution.
-            let trampoline_page_range = if (pad_begin > 0 || pad_end > 0)
+            let trampoline_page_range = if matches!(ta_bin, TaBin::Loading)
+                && (pad_begin > 0 || pad_end > 0)
                 && flags.contains(LdelfMapFlags::LDELF_MAP_FLAG_EXECUTABLE)
                 && self.ta_trampoline_page_range.get().is_none()
             {
-                let ta_uuid = self
-                    .ta_handle_map
-                    .get(handle)
-                    .ok_or(TeeResult::BadParameters)?;
                 // Fail here rather than let `ldelf` allocate over the
                 // trampoline and report something unrelated later.
-                crate::loader::elf::ElfLoader::ta_trampoline_relative_page_range(self, &ta_uuid)
-                    .map_err(|_| TeeResult::BadFormat)?
+                self.with_ta_bin(ta_bin, |ta_bin| {
+                    // Constructing the loader only parses headers; it maps nothing.
+                    crate::loader::elf::ElfLoader::new(self, ta_bin)
+                        .map(|loader| loader.trampoline_relative_page_range())
+                })?
+                .map_err(|_| TeeResult::BadFormat)?
             } else {
                 None
             };
@@ -410,7 +441,7 @@ impl Task {
                 -1,
                 0,
             )
-            .map_err(TeeResult::from)?;
+            .map_err(tee_result_from_errno)?;
         let guard = MmapGuard::new(self, map_base_addr, alloc_len);
 
         let usable_start_addr = map_base_addr
@@ -421,17 +452,12 @@ impl Task {
             return Err(TeeResult::BadFormat);
         }
 
-        if self
-            .read_ta_bin(
-                handle,
-                UserMutPtr::from_usize(usable_start_addr),
-                offs,
-                num_bytes,
-            )
-            .is_none()
-        {
-            return Err(TeeResult::ShortBuffer);
-        }
+        self.read_ta_bin(
+            ta_bin,
+            UserMutPtr::<Platform, _>::from_usize(usable_start_addr),
+            offs,
+            num_bytes,
+        )?;
 
         // Set final permissions for the usable region
         let mut prot = ProtFlags::PROT_READ;
@@ -447,7 +473,11 @@ impl Task {
             .and_then(|len| len.checked_next_multiple_of(PAGE_SIZE))
             .ok_or(TeeResult::BadParameters)?;
         if self
-            .sys_mprotect(UserMutPtr::from_usize(prot_start_addr), prot_len, prot)
+            .sys_mprotect(
+                UserMutPtr::<Platform, _>::from_usize(prot_start_addr),
+                prot_len,
+                prot,
+            )
             .is_err()
         {
             return Err(TeeResult::AccessDenied);
@@ -485,12 +515,16 @@ impl Task {
                 to_release.remove(range.clone());
             }
             for range in to_release.iter() {
-                let _ =
-                    self.sys_munmap(UserMutPtr::from_usize(range.start), range.end - range.start);
+                let _ = self.sys_munmap(
+                    UserMutPtr::<Platform, _>::from_usize(range.start),
+                    range.end - range.start,
+                );
             }
         }
 
-        let _ = va.write_at_offset(0, usable_start_addr);
+        if va.write_at_offset(0, usable_start_addr).is_none() {
+            return Err(TeeResult::AccessDenied);
+        }
         guard.disarm();
         // Record the trampoline pages so the padding checks treat them as unmapped.
         if let Some(range) = trampoline_page_range {
@@ -518,32 +552,45 @@ impl Task {
             "sys_cp_from_bin"
         );
 
-        self.read_ta_bin(handle, UserMutPtr::from_usize(dst), offs, num_bytes)
-            .ok_or(TeeResult::ShortBuffer)?;
-
-        Ok(())
+        let ta_bin = self
+            .ta_handle_map
+            .get(handle)
+            .ok_or(TeeResult::BadParameters)?;
+        self.read_ta_bin(
+            ta_bin,
+            UserMutPtr::<Platform, _>::from_usize(dst),
+            offs,
+            num_bytes,
+        )
     }
 
-    /// Read `count` bytes of the TA binary of the current task from `offset` into
-    /// userspace `dst`.
+    /// Run `f` on the image `ta_bin` refers to; `BadParameters` if it was released.
+    ///
+    /// `f` runs under a shared borrow of `Task::ta_elf`, so it must not mutably borrow it.
+    fn with_ta_bin<R>(&self, ta_bin: TaBin, f: impl FnOnce(&[u8]) -> R) -> Result<R, TeeResult> {
+        match ta_bin {
+            TaBin::Embedded(bytes) => Ok(f(bytes)),
+            TaBin::Loading => self
+                .ta_elf
+                .borrow()
+                .as_deref()
+                .map(f)
+                .ok_or(TeeResult::BadParameters),
+        }
+    }
+
+    /// Read `count` bytes at `offset` of the image `ta_bin` refers to into userspace `dst`.
     fn read_ta_bin(
         &self,
-        handle: u32,
-        dst: UserMutPtr<u8>,
+        ta_bin: TaBin,
+        dst: UserMutPtr<Platform, u8>,
         offset: usize,
         count: usize,
-    ) -> Option<()> {
-        if let Some(ta_uuid) = self.ta_handle_map.get(handle)
-            && let Some(ta_bin) = self.global.get_ta_bin(&ta_uuid)
-        {
-            let end_offset = offset.checked_add(count)?;
-            if end_offset <= ta_bin.len() {
-                dst.copy_from_slice(0, &ta_bin[offset..end_offset])
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    ) -> Result<(), TeeResult> {
+        self.with_ta_bin(ta_bin, |bytes| {
+            let src = bytes.get(offset..offset.checked_add(count)?)?;
+            dst.copy_from_slice(0, src)
+        })?
+        .ok_or(TeeResult::ShortBuffer)
     }
 }

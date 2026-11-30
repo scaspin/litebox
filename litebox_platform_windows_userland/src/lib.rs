@@ -2,12 +2,15 @@
 // Licensed under the MIT license.
 
 //! A [LiteBox platform](../litebox/platform/index.html) for running LiteBox on userland Windows.
+//!
+//! The guest shares the host process's address space, so this platform does not isolate host
+//! memory from the guest: guest code or fixed-address mappings can read or overwrite it.
 
 // Restrict this crate to only work on Windows. For now, we are restricting this to only x86-64
 // Windows, but we _may_ allow for more in the future, if we find it useful to do so.
 #![cfg(all(target_os = "windows", target_arch = "x86_64"))]
 
-use core::cell::Cell;
+use core::cell::{Cell, UnsafeCell};
 use core::panic;
 use core::sync::atomic::{AtomicU32, Ordering};
 use core::time::Duration;
@@ -16,6 +19,7 @@ use std::os::raw::c_void;
 use std::os::windows::io::AsRawHandle as _;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use litebox::arch::x86_64::xstate::{XsaveArea, XsaveChunk, XsaveLayout, XsaveLegacyArea};
 use litebox::platform::ImmediatelyWokenUp;
 use litebox::platform::UnblockedOrTimedOut;
 use litebox::platform::page_mgmt::{
@@ -35,12 +39,17 @@ use windows_sys::Win32::{
         self as Win32_Memory, PrefetchVirtualMemory, VirtualAlloc2, VirtualFree, VirtualProtect,
     },
     System::SystemInformation::{self as Win32_SysInfo, GetSystemTimePreciseAsFileTime},
+    System::SystemServices::MEM_TOP_DOWN,
     System::Threading::{self as Win32_Threading, GetCurrentProcess},
     System::WindowsProgramming::QueryUnbiasedInterruptTimePrecise,
 };
 use zerocopy::{FromBytes, IntoBytes};
 
 extern crate alloc;
+
+const PAGE_SIZE: usize = 4096;
+
+mod page_mgmt;
 
 // Thread-local storage for FS base state
 thread_local! {
@@ -51,12 +60,11 @@ thread_local! {
 ///
 /// This implements the main [`litebox::platform::Provider`] trait, i.e., implements all platform
 /// traits.
-pub struct WindowsUserland {
-    reserved_pages: alloc::vec::Vec<core::ops::Range<usize>>,
+pub struct WindowsUserland<const ALIGN: usize = PAGE_SIZE> {
     sys_info: std::sync::RwLock<Win32_SysInfo::SYSTEM_INFO>,
 }
 
-impl core::fmt::Debug for WindowsUserland {
+impl<const ALIGN: usize> core::fmt::Debug for WindowsUserland<ALIGN> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("WindowsUserland").finish_non_exhaustive()
     }
@@ -66,11 +74,11 @@ impl core::fmt::Debug for WindowsUserland {
 // ensure that the sys_info is only accessed in a thread-safe manner.
 // Moreover, SYSTEM_INFO is only initialized once during platform creation, and it is read-only
 // after that.
-unsafe impl Send for WindowsUserland {}
-unsafe impl Sync for WindowsUserland {}
+unsafe impl<const ALIGN: usize> Send for WindowsUserland<ALIGN> {}
+unsafe impl<const ALIGN: usize> Sync for WindowsUserland<ALIGN> {}
 
 /// Helper functions for managing per-thread FS base
-impl WindowsUserland {
+impl<const ALIGN: usize> WindowsUserland<ALIGN> {
     /// Get the current thread's FS base state
     fn get_thread_fs_base() -> usize {
         THREAD_FS_BASE.get()
@@ -85,7 +93,7 @@ impl WindowsUserland {
     /// Restore the current thread's FS base from saved state
     fn restore_thread_fs_base() {
         unsafe {
-            litebox_common_linux::wrfsbase(THREAD_FS_BASE.get());
+            litebox::arch::x86_64::wrfsbase(THREAD_FS_BASE.get());
         }
     }
 
@@ -95,7 +103,45 @@ impl WindowsUserland {
     }
 }
 
+/// Clears the x87 exception flags and restores the Windows ABI's host x87 control word and MXCSR.
+///
+/// Requires `HOST_X87_CONTROL_WORD` and `HOST_MXCSR` symbol operands.
+macro_rules! restore_host_fp_controls {
+    () => {
+        "
+    fnclex
+    fldcw WORD PTR [rip + {HOST_X87_CONTROL_WORD}]
+    ldmxcsr DWORD PTR [rip + {HOST_MXCSR}]
+"
+    };
+}
+
+/// Runs the Rust handler with host FP controls
+#[unsafe(naked)]
 unsafe extern "system" fn vectored_exception_handler(
+    exception_info: *mut EXCEPTION_POINTERS,
+) -> i32 {
+    core::arch::naked_asm!(
+        ".seh_proc vectored_exception_entry",
+        "sub rsp, 40",
+        ".seh_stackalloc 40",
+        ".seh_endprologue",
+        "fnstcw WORD PTR [rsp + 32]",
+        "stmxcsr DWORD PTR [rsp + 36]",
+        restore_host_fp_controls!(),
+        "call {handler}",
+        "fldcw WORD PTR [rsp + 32]",
+        "ldmxcsr DWORD PTR [rsp + 36]",
+        "add rsp, 40",
+        "ret",
+        ".seh_endproc",
+        HOST_X87_CONTROL_WORD = sym HOST_X87_CONTROL_WORD,
+        HOST_MXCSR = sym HOST_MXCSR,
+        handler = sym vectored_exception_handler_inner,
+    );
+}
+
+unsafe extern "system" fn vectored_exception_handler_inner(
     exception_info: *mut EXCEPTION_POINTERS,
 ) -> i32 {
     let Some(tls) = get_tls_ptr() else {
@@ -128,7 +174,7 @@ unsafe extern "system" fn vectored_exception_handler(
     tls.is_in_guest.set(false);
 
     let regs = unsafe { &mut *tls.guest_context_top.get().wrapping_sub(1) };
-    save_guest_context(regs, context);
+    save_guest_context(tls, regs, context);
 
     // If it looks like fs base was cleared, then go through the interrupt path
     // instead of the exception path to restore the fs base and try again.
@@ -137,10 +183,10 @@ unsafe extern "system" fn vectored_exception_handler(
     // missing a real interrupt that arrives while resuming the guest. Go through
     // the interrupt path to ensure that any pending interrupts are also handled.
     if exception_record.ExceptionCode == Win32_Foundation::EXCEPTION_ACCESS_VIOLATION
-        && unsafe { litebox_common_linux::rdfsbase() } == 0
-        && WindowsUserland::get_thread_fs_base() != 0
+        && unsafe { litebox::arch::x86_64::rdfsbase() } == 0
+        && WindowsUserland::<PAGE_SIZE>::get_thread_fs_base() != 0
     {
-        set_context_to_interrupt_callback(tls, context);
+        set_context_to_interrupt_callback(context);
     } else {
         // Push the exception record onto the host stack.
         let exception_record_ptr = tls.host_sp.get().cast::<EXCEPTION_RECORD>().wrapping_sub(1);
@@ -157,6 +203,10 @@ unsafe extern "system" fn vectored_exception_handler(
         context.Rip = exception_callback as *const () as usize as u64;
         context.Rsp = rsp as u64;
         context.Rbp = tls.host_bp.get() as u64;
+        // `host_sp` points at the slot where `run_thread_arch` saved its
+        // `ThreadContext` argument. Set it to `rcx` (i.e., the first argument) so
+        // that [`exception_handler`] can access it.
+        context.Rcx = unsafe { tls.host_sp.get().cast::<usize>().read() } as u64;
         context.Rdx = exception_record_ptr as u64;
     }
 
@@ -164,9 +214,14 @@ unsafe extern "system" fn vectored_exception_handler(
 }
 
 fn save_guest_context(
+    tls: &TlsState,
     guest_context: &mut litebox_common_linux::PtRegs,
     context: &windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
 ) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        CONTEXT_FLOATING_POINT_AMD64, CONTEXT_XSTATE_AMD64, CopyContext,
+    };
+
     let litebox_common_linux::PtRegs {
         r15,
         r14,
@@ -209,9 +264,21 @@ fn save_guest_context(
     *rip = context.Rip.trunc();
     *eflags = context.EFlags as usize;
     *rsp = context.Rsp.trunc();
+
+    // SAFETY: the current thread is outside the guest, or the target thread is
+    // suspended, so no other code can access `continue_context` concurrently.
+    let ok = unsafe {
+        CopyContext(
+            (*tls.continue_context.get()).as_ptr(),
+            CONTEXT_FLOATING_POINT_AMD64 | CONTEXT_XSTATE_AMD64,
+            context,
+        )
+    };
+    assert_ne!(ok, 0, "CopyContext failed");
+    tls.guest_xstate_format.set(GuestXstateFormat::Windows);
 }
 
-impl WindowsUserland {
+impl<const ALIGN: usize> WindowsUserland<ALIGN> {
     /// Create a new userland-Windows platform for use in `LiteBox`.
     ///
     /// # Panics
@@ -238,15 +305,12 @@ impl WindowsUserland {
             );
         }
 
-        let reserved_pages = Self::read_memory_maps();
-
         let platform = Self {
-            reserved_pages,
             sys_info: std::sync::RwLock::new(sys_info),
         };
 
         // Initialize it's own fs-base (for the main thread)
-        WindowsUserland::init_thread_fs_base();
+        Self::init_thread_fs_base();
 
         // Windows sets FS_BASE to 0 regularly upon scheduling; we register an exception handler
         // to set FS_BASE back to a "stored" value whenever we notice that it has become 0.
@@ -265,54 +329,11 @@ impl WindowsUserland {
         Box::leak(Box::new(platform))
     }
 
-    fn read_memory_maps() -> alloc::vec::Vec<core::ops::Range<usize>> {
-        let mut reserved_pages = alloc::vec::Vec::new();
-        let mut address = 0usize;
-
-        loop {
-            let mut mbi = Win32_Memory::MEMORY_BASIC_INFORMATION::default();
-            let ok = unsafe {
-                Win32_Memory::VirtualQuery(
-                    address as *const c_void,
-                    &raw mut mbi,
-                    core::mem::size_of::<Win32_Memory::MEMORY_BASIC_INFORMATION>(),
-                ) != 0
-            };
-            if !ok {
-                break;
-            }
-
-            if mbi.State == Win32_Memory::MEM_RESERVE || mbi.State == Win32_Memory::MEM_COMMIT {
-                reserved_pages.push(core::ops::Range {
-                    start: mbi.BaseAddress as usize,
-                    end: (mbi.BaseAddress as usize + mbi.RegionSize),
-                });
-            }
-
-            address = mbi.BaseAddress as usize + mbi.RegionSize;
-            if address == 0 {
-                break;
-            }
-        }
-
-        reserved_pages
-    }
-
     /// Retrieves information about the host platform (Windows).
     fn get_system_information(sys_info: &mut Win32_SysInfo::SYSTEM_INFO) {
         unsafe {
             Win32_SysInfo::GetSystemInfo(sys_info);
         }
-    }
-
-    fn round_up_to_granu(&self, x: usize) -> usize {
-        let gran = self.sys_info.read().unwrap().dwAllocationGranularity as usize;
-        (x + gran - 1) & !(gran - 1)
-    }
-
-    fn round_down_to_granu(&self, x: usize) -> usize {
-        let gran = self.sys_info.read().unwrap().dwAllocationGranularity as usize;
-        x & !(gran - 1)
     }
 
     pub fn init_task(&self) -> litebox_common_linux::TaskParams {
@@ -332,7 +353,7 @@ impl WindowsUserland {
 
 impl litebox::platform::Provider for WindowsUserland {}
 
-impl litebox::platform::SignalProvider for WindowsUserland {
+impl<const ALIGN: usize> litebox::platform::SignalProvider for WindowsUserland<ALIGN> {
     type Signal = litebox_common_linux::signal::Signal;
 
     fn take_pending_signals(&self, mut f: impl FnMut(Self::Signal)) {
@@ -401,9 +422,170 @@ fn run_thread_inner(
         ctx,
         tls: &tls_state,
     };
-    ThreadHandle::run_with_handle(&tls_state, || unsafe {
-        run_thread_arch(&mut thread_ctx, &tls_state);
+    ThreadHandle::run_with_handle(&tls_state, || {
+        debug_assert_host_fx_control_state();
+        unsafe { run_thread_arch(&mut thread_ctx, &tls_state) };
     });
+}
+
+/// Windows x64 ABI default: all x87 exceptions masked, 53-bit precision, round to nearest.
+/// Unlike the guest's architectural initial value (0x037f), this selects double precision.
+/// See <https://learn.microsoft.com/en-us/cpp/build/x64-calling-convention#fpcsr>.
+static HOST_X87_CONTROL_WORD: u16 = 0x027f;
+static HOST_MXCSR: u32 = core::arch::x86_64::_MM_MASK_MASK;
+
+#[inline]
+fn debug_assert_host_fx_control_state() {
+    #[cfg(debug_assertions)]
+    {
+        const HOST_MXCSR_CONTROL_MASK: u32 = 0xffc0;
+        let mut x87_control_word = 0_u16;
+        let mut mxcsr = 0_u32;
+        unsafe {
+            core::arch::asm!(
+                "fnstcw WORD PTR [{x87_control_word}]",
+                "stmxcsr DWORD PTR [{mxcsr}]",
+                x87_control_word = in(reg) &raw mut x87_control_word,
+                mxcsr = in(reg) &raw mut mxcsr,
+                options(nostack, preserves_flags),
+            );
+        }
+        debug_assert_eq!(x87_control_word, HOST_X87_CONTROL_WORD);
+        debug_assert_eq!(mxcsr & HOST_MXCSR_CONTROL_MASK, HOST_MXCSR);
+    }
+}
+
+const _: () = assert!(
+    size_of::<windows_sys::Win32::System::Diagnostics::Debug::XSAVE_FORMAT>()
+        == size_of::<XsaveLegacyArea>()
+);
+
+fn restore_xsave_to_context(
+    xsave: &XsaveArea,
+    context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+) {
+    use windows_sys::Win32::System::Diagnostics::Debug::{
+        CONTEXT_XSTATE_AMD64, LocateXStateFeature, SetXStateFeaturesMask, XSAVE_FORMAT,
+    };
+
+    let legacy_state = xsave.materialized_legacy_area();
+    context.MxCsr = legacy_state.mxcsr;
+    // SAFETY: XSAVE_FORMAT is Windows' representation of the architectural
+    // legacy area, and its size is checked above.
+    context.Anonymous.FltSave = unsafe {
+        core::ptr::from_ref(&legacy_state)
+            .cast::<XSAVE_FORMAT>()
+            .read_unaligned()
+    };
+    if context.ContextFlags & CONTEXT_XSTATE_AMD64 != CONTEXT_XSTATE_AMD64 {
+        return;
+    }
+
+    let layout = XsaveLayout::get();
+    let xstate_bv = xsave.xstate_bv();
+    for component in &layout.components {
+        if xstate_bv & (1 << component.id) == 0 {
+            continue;
+        }
+        let mut length = 0;
+        // SAFETY: The context has initialized XSTATE storage, checked above.
+        let destination =
+            unsafe { LocateXStateFeature(context, component.id, &raw mut length).cast::<u8>() };
+        assert!(!destination.is_null());
+        assert_eq!(length as usize, component.size);
+        // SAFETY: The component fits both disjoint buffers and is marked valid.
+        unsafe {
+            destination
+                .copy_from_nonoverlapping(xsave.as_ptr().add(component.offset), component.size);
+        }
+    }
+    // SAFETY: The context owns initialized XSTATE storage for the enabled features.
+    let ok = unsafe { SetXStateFeaturesMask(context, xstate_bv & layout.mask) };
+    assert_ne!(ok, 0, "SetXStateFeaturesMask failed");
+}
+
+/// Represents an extended CPU context, including the XSAVE area.
+struct ExtendedContext {
+    /// Storage for the Windows context, including the XSAVE area.
+    _storage: Box<[XsaveChunk]>,
+    /// Pointer to the Windows context (i.e., `_storage`)
+    context: *mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
+}
+
+impl ExtendedContext {
+    fn new() -> Self {
+        static CONTEXT_LENGTH: OnceLock<u32> = OnceLock::new();
+
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            CONTEXT_ALL_AMD64, CONTEXT_XSTATE_AMD64, InitializeContext, SetXStateFeaturesMask,
+        };
+
+        let flags = CONTEXT_ALL_AMD64 | CONTEXT_XSTATE_AMD64;
+        let mut context_length = *CONTEXT_LENGTH.get_or_init(|| {
+            let mut context_length = 0;
+            let mut context = core::ptr::null_mut();
+            let ok = unsafe {
+                InitializeContext(
+                    core::ptr::null_mut(),
+                    flags,
+                    &raw mut context,
+                    &raw mut context_length,
+                )
+            };
+            assert_eq!(ok, 0);
+            assert_ne!(context_length, 0);
+            context_length
+        });
+
+        let chunk_count = (context_length as usize).div_ceil(size_of::<XsaveChunk>());
+        let mut storage = vec![XsaveChunk([0; 64]); chunk_count].into_boxed_slice();
+        let mut context = core::ptr::null_mut();
+        let ok = unsafe {
+            InitializeContext(
+                storage.as_mut_ptr().cast(),
+                flags,
+                &raw mut context,
+                &raw mut context_length,
+            )
+        };
+        assert_ne!(ok, 0, "InitializeContext failed");
+        let ok = unsafe { SetXStateFeaturesMask(context, XsaveLayout::get().mask) };
+        assert_ne!(ok, 0, "SetXStateFeaturesMask failed");
+        Self {
+            _storage: storage,
+            context,
+        }
+    }
+
+    fn as_ptr(&self) -> *mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT {
+        self.context
+    }
+
+    fn context_mut(&mut self) -> &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT {
+        unsafe { &mut *self.context }
+    }
+
+    fn prepare_for_capture(
+        &mut self,
+    ) -> &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT {
+        use windows_sys::Win32::System::Diagnostics::Debug::{
+            CONTEXT_ALL_AMD64, CONTEXT_XSTATE_AMD64, SetXStateFeaturesMask,
+        };
+
+        let context = self.context_mut();
+        context.ContextFlags = CONTEXT_ALL_AMD64 | CONTEXT_XSTATE_AMD64;
+        // SAFETY: The context retains its initialized extended storage across captures.
+        let ok = unsafe { SetXStateFeaturesMask(context, XsaveLayout::get().mask) };
+        assert_ne!(ok, 0, "SetXStateFeaturesMask failed");
+        context
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+enum GuestXstateFormat {
+    Native,
+    Windows,
 }
 
 static TLS_INDEX: AtomicU32 = AtomicU32::new(u32::MAX);
@@ -415,8 +597,13 @@ struct TlsState {
     scratch: Cell<usize>,
     is_in_guest: Cell<bool>,
     interrupt: Cell<bool>,
-    continue_context:
-        Box<std::cell::UnsafeCell<windows_sys::Win32::System::Diagnostics::Debug::CONTEXT>>,
+    continue_context: UnsafeCell<ExtendedContext>,
+    /// Scratch storage used exclusively under the target thread-handle mutex.
+    interrupt_context: UnsafeCell<ExtendedContext>,
+    guest_xsave_ptr: Cell<*mut u8>,
+    guest_xsave_area: UnsafeCell<XsaveArea>,
+    guest_xsave_mask: u64,
+    guest_xstate_format: Cell<GuestXstateFormat>,
     /// Bitmask of pending host-originated signals for this thread.
     pending_host_signals: AtomicU32,
     /// Pointer to the `Waker` currently being waited on, or null if not
@@ -427,6 +614,8 @@ struct TlsState {
 impl TlsState {
     /// Creates a new `TlsState` with all fields zeroed / defaulted.
     fn new() -> Self {
+        let mut guest_xsave_area = XsaveArea::initial(XsaveLayout::get());
+        let guest_xsave_ptr = guest_xsave_area.as_mut_ptr();
         Self {
             host_sp: Cell::new(core::ptr::null_mut()),
             host_bp: Cell::new(core::ptr::null_mut()),
@@ -434,7 +623,12 @@ impl TlsState {
             scratch: 0.into(),
             is_in_guest: false.into(),
             interrupt: false.into(),
-            continue_context: Box::default(),
+            continue_context: UnsafeCell::new(ExtendedContext::new()),
+            interrupt_context: UnsafeCell::new(ExtendedContext::new()),
+            guest_xsave_ptr: Cell::new(guest_xsave_ptr),
+            guest_xsave_area: UnsafeCell::new(guest_xsave_area),
+            guest_xsave_mask: XsaveLayout::get().mask,
+            guest_xstate_format: Cell::new(GuestXstateFormat::Native),
             pending_host_signals: AtomicU32::new(0),
             waiting_waker: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
         }
@@ -563,7 +757,6 @@ syscall_callback:
     mov     QWORD PTR [r11 + {SCRATCH}], rsp
     mov     rsp, QWORD PTR [r11 + {GUEST_CONTEXT_TOP}]
 
-    // TODO: save float and vector registers (xsave or fxsave)
     // Save caller-saved registers
     push    0x2b       // pt_regs->ss = __USER_DS
     push    QWORD PTR [r11 + {SCRATCH}] // pt_regs->sp
@@ -588,6 +781,15 @@ syscall_callback:
     push    r14
     push    r15
 
+    // Save guest XSTATE now that the guest GPRs are preserved.
+    mov     eax, DWORD PTR [r11 + {XSAVE_MASK}]
+    mov     edx, DWORD PTR [r11 + {XSAVE_MASK} + 4]
+    mov     r10, QWORD PTR [r11 + {GUEST_XSAVE_PTR}]
+    xsave64 [r10]
+    mov     BYTE PTR [r11 + {GUEST_XSTATE_FORMAT}], 0
+",
+    restore_host_fp_controls!(),
+"
     /// Reestablish the stack and frame pointers.
     mov     rsp, [r11 + {HOST_SP}]
     mov     rbp, [r11 + {HOST_BP}]
@@ -599,14 +801,23 @@ syscall_callback:
     jmp .Ldone
 
 exception_callback:
+",
+    restore_host_fp_controls!(),
+"
     // Handle the exception. The stack and frame pointers are already restored,
     // and the guest context is up to date. rcx contains a pointer to the
     // guest pt_regs, and rdx contains a pointer to the exception record.
-    mov  rcx, QWORD PTR [rsp] // thread_ctx
     call {exception_handler}
     jmp .Ldone
 
 interrupt_callback:
+    mov     r11d, DWORD PTR [rip + {TLS_INDEX}]
+    mov     r11, QWORD PTR gs:[r11 * 8 + TEB_TLS_SLOTS_OFFSET]
+    mov     rsp, [r11 + {HOST_SP}]
+    mov     rbp, [r11 + {HOST_BP}]
+",
+    restore_host_fp_controls!(),
+"
     mov  rcx, QWORD PTR [rsp] // thread_ctx
     call {interrupt_handler}
     jmp .Ldone
@@ -646,6 +857,11 @@ interrupt_callback:
     GUEST_CONTEXT_TOP = const core::mem::offset_of!(TlsState, guest_context_top),
     SCRATCH = const core::mem::offset_of!(TlsState, scratch),
     IS_IN_GUEST = const core::mem::offset_of!(TlsState, is_in_guest),
+    HOST_X87_CONTROL_WORD = sym HOST_X87_CONTROL_WORD,
+    HOST_MXCSR = sym HOST_MXCSR,
+    GUEST_XSAVE_PTR = const core::mem::offset_of!(TlsState, guest_xsave_ptr),
+    XSAVE_MASK = const core::mem::offset_of!(TlsState, guest_xsave_mask),
+    GUEST_XSTATE_FORMAT = const core::mem::offset_of!(TlsState, guest_xstate_format),
     );
 }
 
@@ -661,10 +877,26 @@ interrupt_callback:
 ///
 unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
     #[unsafe(naked)]
-    extern "C" fn switch_to_guest_sysret(ctx: &litebox_common_linux::PtRegs) -> ! {
+    extern "C" fn switch_to_guest_sysret(ctx: &litebox_common_linux::PtRegs, tls: &TlsState) -> ! {
+        // Set `in_guest` now, then check if there is a pending interrupt. If
+        // so, jump to the interrupt handler.
+        //
+        // If an interrupt arrives after the check, then the signal handler will
+        // see that the IP is between `switch_to_guest_start` and
+        // `switch_to_guest_end` and will set the `interrupt` and jump to
+        // `interrupt_callback`.
         core::arch::naked_asm!(
-            // Load all registers from the guest context structure.
             "switch_to_guest_start:",
+            "mov BYTE PTR [rdx + {IS_IN_GUEST}], 1",
+            "cmp BYTE PTR [rdx + {INTERRUPT}], 0",
+            "je 2f",
+            "jmp {interrupt_callback}",
+            "2:",
+            "mov r10, [rdx + {GUEST_XSAVE_PTR}]",
+            "mov eax, DWORD PTR [rdx + {XSAVE_MASK}]",
+            "mov edx, DWORD PTR [rdx + {XSAVE_MASK} + 4]",
+            "xrstor64 [r10]",
+            // Load all registers from the guest context structure.
             "mov rsp, rcx",
             "pop r15",
             "pop r14",
@@ -688,13 +920,18 @@ unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
             "pop rsp",
             "jmp rcx", // jump to the entry point of the thread
             "switch_to_guest_end:",
+            IS_IN_GUEST = const core::mem::offset_of!(TlsState, is_in_guest),
+            INTERRUPT = const core::mem::offset_of!(TlsState, interrupt),
+            GUEST_XSAVE_PTR = const core::mem::offset_of!(TlsState, guest_xsave_ptr),
+            XSAVE_MASK = const core::mem::offset_of!(TlsState, guest_xsave_mask),
+            interrupt_callback = sym interrupt_callback,
         );
     }
 
     fn switch_to_guest_ntcontinue(tls: &TlsState, ctx: &litebox_common_linux::PtRegs) -> ! {
         use litebox::utils::ReinterpretSignedExt;
         use windows_sys::Win32::System::Diagnostics::Debug::{
-            CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_INTEGER_AMD64,
+            CONTEXT, CONTEXT_CONTROL_AMD64, CONTEXT_FLOATING_POINT_AMD64, CONTEXT_INTEGER_AMD64,
         };
         #[link(name = "ntdll")]
         unsafe extern "system" {
@@ -703,36 +940,54 @@ unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
                 raise_alert: u8,
             ) -> windows_sys::Win32::Foundation::NTSTATUS;
         }
-        let win_ctx = tls.continue_context.get();
+        let win_ctx = unsafe { (*tls.continue_context.get()).as_ptr() };
+        let native_xstate = tls.guest_xstate_format.get() == GuestXstateFormat::Native;
         // SAFETY: no other code accesses `continue_context` while `is_in_guest` is false.
         unsafe {
-            win_ctx.write(CONTEXT {
-                ContextFlags: CONTEXT_CONTROL_AMD64 | CONTEXT_INTEGER_AMD64,
-                EFlags: ctx.eflags.trunc(),
-                Rax: ctx.rax as u64,
-                Rcx: ctx.rcx as u64,
-                Rdx: ctx.rdx as u64,
-                Rbx: ctx.rbx as u64,
-                Rsp: ctx.rsp as u64,
-                Rbp: ctx.rbp as u64,
-                Rsi: ctx.rsi as u64,
-                Rdi: ctx.rdi as u64,
-                R8: ctx.r8 as u64,
-                R9: ctx.r9 as u64,
-                R10: ctx.r10 as u64,
-                R11: ctx.r11 as u64,
-                R12: ctx.r12 as u64,
-                R13: ctx.r13 as u64,
-                R14: ctx.r14 as u64,
-                R15: ctx.r15 as u64,
-                Rip: ctx.rip as u64,
-                ..CONTEXT::default()
-            });
+            let win_ctx = &mut *win_ctx;
+            win_ctx.ContextFlags = CONTEXT_CONTROL_AMD64
+                | CONTEXT_INTEGER_AMD64
+                | CONTEXT_FLOATING_POINT_AMD64
+                | windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_XSTATE_AMD64;
+            win_ctx.EFlags = ctx.eflags.trunc();
+            win_ctx.Rax = ctx.rax as u64;
+            win_ctx.Rcx = ctx.rcx as u64;
+            win_ctx.Rdx = ctx.rdx as u64;
+            win_ctx.Rbx = ctx.rbx as u64;
+            win_ctx.Rsp = ctx.rsp as u64;
+            win_ctx.Rbp = ctx.rbp as u64;
+            win_ctx.Rsi = ctx.rsi as u64;
+            win_ctx.Rdi = ctx.rdi as u64;
+            win_ctx.R8 = ctx.r8 as u64;
+            win_ctx.R9 = ctx.r9 as u64;
+            win_ctx.R10 = ctx.r10 as u64;
+            win_ctx.R11 = ctx.r11 as u64;
+            win_ctx.R12 = ctx.r12 as u64;
+            win_ctx.R13 = ctx.r13 as u64;
+            win_ctx.R14 = ctx.r14 as u64;
+            win_ctx.R15 = ctx.r15 as u64;
+            win_ctx.Rip = ctx.rip as u64;
+            if native_xstate {
+                restore_xsave_to_context(&*tls.guest_xsave_area.get(), win_ctx);
+            }
         }
+        tls.guest_xstate_format.set(GuestXstateFormat::Windows);
         // Ensure the context is written before we set `is_in_guest` so that
         // `ThreadHandle::interrupt` can see a consistent state.
         std::sync::atomic::compiler_fence(Ordering::Release);
-        tls.is_in_guest.set(true);
+        unsafe {
+            core::arch::asm!(
+                "mov BYTE PTR [{tls} + {IS_IN_GUEST}], 1",
+                "cmp BYTE PTR [{tls} + {INTERRUPT}], 0",
+                "je 2f",
+                "jmp {interrupt_callback}",
+                "2:",
+                tls = in(reg) tls,
+                IS_IN_GUEST = const core::mem::offset_of!(TlsState, is_in_guest),
+                INTERRUPT = const core::mem::offset_of!(TlsState, interrupt),
+                interrupt_callback = sym interrupt_callback,
+            );
+        }
         unsafe {
             let status = NtContinue(win_ctx, 0);
             panic!(
@@ -749,7 +1004,7 @@ unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
     assert!(!tls.is_in_guest.get());
 
     // Restore fsbase for the guest.
-    WindowsUserland::restore_thread_fs_base();
+    WindowsUserland::<PAGE_SIZE>::restore_thread_fs_base();
 
     // The fast path for switching to the guest relies on rcx == rip. This is
     // the common case, because the syscall instruction sets rcx to rip at entry
@@ -758,9 +1013,8 @@ unsafe extern "C" fn switch_to_guest(ctx: &litebox_common_linux::PtRegs) -> ! {
     //
     // This is much slower, but it is only used for things like signal handlers,
     // so it should not be on the critical path.
-    if ctx.rcx == ctx.rip {
-        tls.is_in_guest.set(true);
-        switch_to_guest_sysret(ctx)
+    if tls.guest_xstate_format.get() == GuestXstateFormat::Native && ctx.rcx == ctx.rip {
+        switch_to_guest_sysret(ctx, tls)
     } else {
         switch_to_guest_ntcontinue(tls, ctx)
     }
@@ -778,7 +1032,7 @@ fn thread_start(
     run_thread_inner(shim.as_ref(), &mut ctx);
 }
 
-impl litebox::platform::ThreadProvider for WindowsUserland {
+impl<const ALIGN: usize> litebox::platform::ThreadProvider for WindowsUserland<ALIGN> {
     type ExecutionContext = litebox_common_linux::PtRegs;
     type ThreadSpawnError = std::io::Error;
     type ThreadHandle = ThreadHandle;
@@ -791,6 +1045,7 @@ impl litebox::platform::ThreadProvider for WindowsUserland {
         >,
     ) -> Result<(), Self::ThreadSpawnError> {
         let ctx = ctx.clone();
+        // TODO: Inherit the calling guest's saved extended CPU state.
         // TODO: do we need to wait for the handle in the main thread?
         let _handle = std::thread::Builder::new().spawn(move || thread_start(init_thread, ctx))?;
 
@@ -820,7 +1075,7 @@ impl litebox::platform::ThreadProvider for WindowsUserland {
     }
 }
 
-impl litebox::platform::TimerProvider for WindowsUserland {
+impl<const ALIGN: usize> litebox::platform::TimerProvider for WindowsUserland<ALIGN> {
     type TimerHandle = TimerHandle;
     type Signal = litebox_common_linux::signal::Signal;
 
@@ -1140,15 +1395,14 @@ impl ThreadHandle {
         // 4. In the guest. Save the guest context and jump to the interrupt callback.
 
         // Get the current register context.
-        let mut context = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT {
-            ContextFlags: windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64
-                | windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_INTEGER_AMD64,
-            ..Default::default()
-        };
+        // SAFETY: The target thread-handle mutex serializes all users of this
+        // scratch buffer. It is separate from the saved guest continue_context.
+        let extended_context = unsafe { &mut *target_tls.interrupt_context.get() };
+        let context = extended_context.prepare_for_capture();
         let r = unsafe {
             windows_sys::Win32::System::Diagnostics::Debug::GetThreadContext(
                 inner.handle.as_raw_handle(),
-                &raw mut context,
+                context,
             )
         };
         assert_ne!(
@@ -1166,48 +1420,46 @@ impl ThreadHandle {
             // context, since it's already saved.
             true
         } else if is_in_ntdll_or_this(context.Rip.trunc()) {
-            // Case 2/3: we can't distinguish between them. For case 2 we don't
-            // need to do anything, but for case 3 we need to update the
+            // Case 2/3: we can't distinguish between them. For case 3 we don't
+            // need to do anything, but for case 2 we need to update the
             // NtContinue context to point to the interrupt callback (the guest
             // context is already up to date).
             //
-            // In case 2, the NtContinue context is not being used, so it is
+            // In case 3, the NtContinue context is not being used, so it is
             // safe to update it anyway.
 
             // SAFETY: `continue_context` is not accessed by user-mode code
             // while `is_in_guest` is true.
-            let continue_context = unsafe { &mut *target_tls.continue_context.get() };
-            set_context_to_interrupt_callback(target_tls, continue_context);
+            let continue_context = unsafe { (*target_tls.continue_context.get()).as_ptr() };
+            set_context_to_interrupt_callback(unsafe { &mut *continue_context });
             false
         } else {
             // Case 4: save the guest context and jump to interrupt callback.
-            save_guest_context(unsafe { &mut *guest_context }, &context);
+            save_guest_context(target_tls, unsafe { &mut *guest_context }, context);
             true
         };
         if run_interrupt_callback {
-            set_context_to_interrupt_callback(target_tls, &mut context);
+            set_context_to_interrupt_callback(context);
+            context.ContextFlags =
+                windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64;
+            // SAFETY: The target is suspended and only its control state is changed.
             unsafe {
                 windows_sys::Win32::System::Diagnostics::Debug::SetThreadContext(
                     inner.handle.as_raw_handle(),
-                    &raw const context,
+                    context,
                 );
             }
         }
     }
 }
 
-/// Updates `context` to jump to the interrupt callback with the given
-/// `guest_context` pointer.
+/// Updates `context` to jump to the interrupt callback, which restores the host stack.
 fn set_context_to_interrupt_callback(
-    tls: &TlsState,
     context: &mut windows_sys::Win32::System::Diagnostics::Debug::CONTEXT,
 ) {
-    let required_flags = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64
-        | windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_INTEGER_AMD64;
+    let required_flags = windows_sys::Win32::System::Diagnostics::Debug::CONTEXT_CONTROL_AMD64;
     assert_eq!(context.ContextFlags & required_flags, required_flags);
     context.Rip = interrupt_callback as *const () as usize as u64;
-    context.Rsp = tls.host_sp.get().addr() as u64;
-    context.Rbp = tls.host_bp.get().addr() as u64;
 }
 
 /// Returns true if the given instruction pointer is in ntdll.dll or this module.
@@ -1375,7 +1627,7 @@ impl litebox::platform::RawMutex for RawMutex {
     }
 }
 
-impl litebox::platform::IPInterfaceProvider for WindowsUserland {
+impl<const ALIGN: usize> litebox::platform::IPInterfaceProvider for WindowsUserland<ALIGN> {
     fn send_ip_packet(&self, packet: &[u8]) -> Result<(), litebox::platform::SendError> {
         unimplemented!(
             "send_ip_packet is not implemented for Windows yet. packet length: {}",
@@ -1394,7 +1646,7 @@ impl litebox::platform::IPInterfaceProvider for WindowsUserland {
     }
 }
 
-impl litebox::platform::TimeProvider for WindowsUserland {
+impl<const ALIGN: usize> litebox::platform::TimeProvider for WindowsUserland<ALIGN> {
     type Instant = Instant;
     type SystemTime = SystemTime;
 
@@ -1472,7 +1724,7 @@ impl litebox::platform::SystemTime for SystemTime {
     }
 }
 
-impl litebox::platform::ArchSpecificProvider for WindowsUserland {
+impl<const ALIGN: usize> litebox::platform::ArchSpecificProvider for WindowsUserland<ALIGN> {
     fn set_arch_specific_register(
         &self,
         reg: &litebox::platform::ArchSpecificRegister,
@@ -1480,7 +1732,7 @@ impl litebox::platform::ArchSpecificProvider for WindowsUserland {
     ) -> Result<(), litebox::platform::ArchSpecificError> {
         match reg {
             litebox::platform::ArchSpecificRegister::FsBase => {
-                if litebox_common_linux::arch::is_valid_user_fs_base(val) {
+                if litebox::arch::x86_64::is_valid_user_fs_base(val) {
                     // Use WindowsUserland's per-thread FS base management system
                     Self::set_thread_fs_base(val);
                     Ok(())
@@ -1522,338 +1774,12 @@ type UserMutPtr<T> = litebox::platform::common_providers::userspace_pointers::Us
     T,
 >;
 
-impl litebox::platform::RawPointerProvider for WindowsUserland {
+impl<const ALIGN: usize> litebox::platform::RawPointerProvider for WindowsUserland<ALIGN> {
     type RawConstPointer<T: FromBytes> = UserConstPtr<T>;
     type RawMutPointer<T: FromBytes + IntoBytes> = UserMutPtr<T>;
 }
 
-#[allow(
-    clippy::match_same_arms,
-    reason = "Iterate over all cases for prot_flags."
-)]
-fn prot_flags(flags: MemoryRegionPermissions) -> Win32_Memory::PAGE_PROTECTION_FLAGS {
-    match (
-        flags.contains(MemoryRegionPermissions::READ),
-        flags.contains(MemoryRegionPermissions::WRITE),
-        flags.contains(MemoryRegionPermissions::EXEC),
-    ) {
-        // no permissions
-        (false, false, false) => Win32_Memory::PAGE_NOACCESS,
-        // read-only
-        (true, false, false) => Win32_Memory::PAGE_READONLY,
-        // write-only (Windows doesn't have write-only, so we use r+w)
-        (false, true, false) => Win32_Memory::PAGE_READWRITE,
-        // read-write
-        (true, true, false) => Win32_Memory::PAGE_READWRITE,
-        // exeute-only (Windows doesn't have execute-only, so we use r+x)
-        (false, false, true) => Win32_Memory::PAGE_EXECUTE_READ,
-        // read-execute
-        (true, false, true) => Win32_Memory::PAGE_EXECUTE_READ,
-        // write-execute (Windows doesn't have write-execute, so we use rwx)
-        (false, true, true) => Win32_Memory::PAGE_EXECUTE_READWRITE,
-        // read-write-execute
-        (true, true, true) => Win32_Memory::PAGE_EXECUTE_READWRITE,
-    }
-}
-
-fn do_prefetch_on_range(start: usize, size: usize) {
-    let ok = unsafe {
-        let prefetch_entry = Win32_Memory::WIN32_MEMORY_RANGE_ENTRY {
-            VirtualAddress: start as *mut c_void,
-            NumberOfBytes: size,
-        };
-        PrefetchVirtualMemory(GetCurrentProcess(), 1, &raw const prefetch_entry, 0) != 0
-    };
-    assert!(ok, "PrefetchVirtualMemory failed with error: {}", unsafe {
-        GetLastError()
-    });
-}
-
-fn do_query_on_region(mbi: &mut Win32_Memory::MEMORY_BASIC_INFORMATION, base_addr: *mut c_void) {
-    let ok = unsafe {
-        Win32_Memory::VirtualQuery(
-            base_addr,
-            mbi,
-            core::mem::size_of::<Win32_Memory::MEMORY_BASIC_INFORMATION>(),
-        ) != 0
-    };
-    assert!(ok, "VirtualQuery addr={:p} failed: {}", base_addr, unsafe {
-        GetLastError()
-    });
-}
-
-/// Helper method to process a memory range by iterating through Windows memory regions.
-///
-/// Windows memory is managed in Virtual Address Descriptors (VADs) at the NT kernel level,
-/// which means a single user-space range might span multiple regions. This helper method
-/// queries each region within the specified range and applies the given operation.
-///
-/// # Parameters
-/// - `range`: The memory range to process
-/// - `operation`: A closure that takes (region_range, region_state) and returns Result<bool, E>.
-///
-/// # Panics
-///
-/// Panics if the operation returns false for any region.
-fn process_memory_range_by_regions<F, E>(
-    mut range: core::ops::Range<usize>,
-    mut operation: F,
-) -> Result<(), E>
-where
-    F: FnMut(core::ops::Range<usize>, Win32_Memory::VIRTUAL_ALLOCATION_TYPE) -> Result<bool, E>,
-{
-    while !range.is_empty() {
-        let mut mbi = Win32_Memory::MEMORY_BASIC_INFORMATION::default();
-        do_query_on_region(&mut mbi, range.start as *mut c_void);
-        debug_assert_eq!(range.start, mbi.BaseAddress as usize);
-        let len = mbi.RegionSize.min(range.len());
-        let success = operation(range.start..range.start + len, mbi.State)?;
-        assert!(
-            success,
-            "operation failed on region {:p}-{:p}: {}",
-            range.start as *mut c_void,
-            (range.start + len) as *mut c_void,
-            std::io::Error::last_os_error()
-        );
-        range = (range.start + len)..range.end;
-    }
-    Ok(())
-}
-
-macro_rules! debug_assert_alignment {
-    ($r:ident, $page_size:expr) => {
-        debug_assert!($r.start.is_multiple_of($page_size));
-        debug_assert!($r.end.is_multiple_of($page_size));
-    };
-}
-
-impl<const ALIGN: usize> litebox::platform::PageManagementProvider<ALIGN> for WindowsUserland {
-    // TODO(chuqi): These are currently "magic numbers" grabbed from my Windows 11 SystemInformation.
-    // The actual values should be determined by `GetSystemInfo()`.
-    //
-    // NOTE: make sure the values are PAGE_ALIGNED.
-    const TASK_ADDR_MIN: usize = 0x1_0000;
-    const TASK_ADDR_MAX: usize = 0x7FFF_FFFE_F000;
-    fn allocate_pages(
-        &self,
-        suggested_range: core::ops::Range<usize>,
-        initial_permissions: MemoryRegionPermissions,
-        can_grow_down: bool,
-        populate_pages_immediately: bool,
-        fixed_address_behavior: FixedAddressBehavior,
-    ) -> Result<Self::RawMutPointer<u8>, AllocationError> {
-        debug_assert!(ALIGN.is_multiple_of(self.sys_info.read().unwrap().dwPageSize as usize));
-        debug_assert_alignment!(suggested_range, ALIGN);
-
-        // A helper closure to reserve and commit memory in one go.
-        //
-        // Note that MEM_RESERVE requires the base address to be aligned to system allocation granularity,
-        // while MEM_COMMIT only requires page-aligned address.
-        //
-        // To ensure future MEM_COMMIT calls on sub-ranges succeed, we always reserve the entire aligned range
-        // (i.e., MEM_RESERVE size is also made aligned to system allocation granularity).
-        let reserve_and_commit = |r: core::ops::Range<usize>,
-                                  flags: Win32_Memory::PAGE_PROTECTION_FLAGS|
-         -> *mut c_void {
-            let aligned_start_addr = self.round_down_to_granu(r.start);
-            let aligned_end_addr = self.round_up_to_granu(r.end);
-            let ptr = unsafe {
-                VirtualAlloc2(
-                    GetCurrentProcess(),
-                    aligned_start_addr as *mut c_void,
-                    aligned_end_addr - aligned_start_addr,
-                    Win32_Memory::MEM_RESERVE,
-                    Win32_Memory::PAGE_NOACCESS,
-                    core::ptr::null_mut(),
-                    0,
-                )
-            };
-            if ptr.is_null() {
-                core::ptr::null_mut()
-            } else {
-                unsafe {
-                    VirtualAlloc2(
-                        GetCurrentProcess(),
-                        if r.start == 0 {
-                            ptr
-                        } else {
-                            r.start as *mut c_void
-                        },
-                        r.len(),
-                        Win32_Memory::MEM_COMMIT,
-                        flags,
-                        core::ptr::null_mut(),
-                        0,
-                    )
-                }
-            }
-        };
-
-        let mut base_addr = suggested_range.start as *mut c_void;
-        let size = suggested_range.len();
-        // TODO: For Windows, there is no MAP_GROWDOWN features so far.
-        let _ = can_grow_down;
-
-        if suggested_range.start != 0 {
-            assert!(suggested_range.start >= <WindowsUserland as litebox::platform::PageManagementProvider<ALIGN>>::
-                                                            TASK_ADDR_MIN);
-            assert!(suggested_range.end <= <WindowsUserland as litebox::platform::PageManagementProvider<ALIGN>>::
-                                                            TASK_ADDR_MAX);
-
-            let has_committed_page =
-                process_memory_range_by_regions(suggested_range.clone(), |_r, state| {
-                    if state == Win32_Memory::MEM_COMMIT {
-                        Err(())
-                    } else {
-                        Ok(true)
-                    }
-                })
-                .is_err();
-            if has_committed_page && fixed_address_behavior == FixedAddressBehavior::Hint {
-                // If any page in the suggested range is already committed, and the caller
-                // did not request a fixed address, we ask the OS to allocate a new region.
-                base_addr = core::ptr::null_mut();
-            } else if has_committed_page
-                && fixed_address_behavior == FixedAddressBehavior::NoReplace
-            {
-                return Err(AllocationError::AddressInUse);
-            } else {
-                process_memory_range_by_regions(
-                    suggested_range,
-                    |r, state| -> Result<bool, std::convert::Infallible> {
-                        let ok = match state {
-                            // In case the region is already reserved, we just need to commit it.
-                            // In case the region is already committed, decommit and recommit it.
-                            Win32_Memory::MEM_RESERVE | Win32_Memory::MEM_COMMIT => {
-                                if state == Win32_Memory::MEM_COMMIT {
-                                    // TODO: handle this race condition properly.
-                                    assert_eq!(
-                                        fixed_address_behavior,
-                                        FixedAddressBehavior::Replace,
-                                        "raced with another memory allocator"
-                                    );
-                                    let decommit_ok = unsafe {
-                                        VirtualFree(
-                                            r.start as *mut c_void,
-                                            r.len(),
-                                            Win32_Memory::MEM_DECOMMIT,
-                                        )
-                                    } != 0;
-                                    assert!(
-                                        decommit_ok,
-                                        "VirtualFree(DECOMMIT) failed: {}",
-                                        unsafe { GetLastError() }
-                                    );
-                                }
-                                let ptr = unsafe {
-                                    VirtualAlloc2(
-                                        GetCurrentProcess(),
-                                        r.start as *mut c_void,
-                                        r.len(),
-                                        Win32_Memory::MEM_COMMIT,
-                                        prot_flags(initial_permissions),
-                                        core::ptr::null_mut(),
-                                        0,
-                                    )
-                                };
-                                !ptr.is_null()
-                            }
-                            // In case the region is free, we need to reserve and commit it.
-                            Win32_Memory::MEM_FREE => {
-                                let ptr =
-                                    reserve_and_commit(r.clone(), prot_flags(initial_permissions));
-                                !ptr.is_null()
-                            }
-                            _ => unimplemented!(
-                                "Unexpected memory state: {:?} when allocating pages",
-                                state
-                            ),
-                        };
-                        // Prefetch the memory range if requested
-                        if ok && populate_pages_immediately {
-                            do_prefetch_on_range(r.start, r.len());
-                        }
-                        Ok(ok)
-                    },
-                )
-                .unwrap();
-                return Ok(UserMutPtr::from_ptr(base_addr.cast()));
-            }
-        }
-
-        debug_assert!(base_addr.is_null());
-        let ptr = reserve_and_commit(0..size, prot_flags(initial_permissions));
-        assert!(
-            !ptr.is_null(),
-            "VirtualAlloc2(RESERVE|COMMIT size=0x{:x}) failed: {}",
-            size,
-            std::io::Error::last_os_error()
-        );
-
-        // Prefetch the memory range if requested
-        if populate_pages_immediately {
-            do_prefetch_on_range(ptr as usize, size);
-        }
-        Ok(UserMutPtr::from_ptr(ptr.cast::<u8>()))
-    }
-
-    unsafe fn deallocate_pages(
-        &self,
-        range: core::ops::Range<usize>,
-    ) -> Result<(), litebox::platform::page_mgmt::DeallocationError> {
-        debug_assert_alignment!(range, ALIGN);
-        process_memory_range_by_regions(
-            range,
-            |r, state| -> Result<bool, std::convert::Infallible> {
-                debug_assert_ne!(
-                    state,
-                    Win32_Memory::MEM_FREE,
-                    "Trying to deallocate a free region: {:p}-{:p}",
-                    r.start as *mut c_void,
-                    r.end as *mut c_void
-                );
-                Ok(unsafe {
-                    VirtualFree(r.start as *mut c_void, r.len(), Win32_Memory::MEM_DECOMMIT)
-                } != 0)
-            },
-        )
-        .expect("deallocate_pages failed");
-        Ok(())
-    }
-
-    unsafe fn update_permissions(
-        &self,
-        range: core::ops::Range<usize>,
-        new_permissions: MemoryRegionPermissions,
-    ) -> Result<(), litebox::platform::page_mgmt::PermissionUpdateError> {
-        debug_assert_alignment!(range, ALIGN);
-        let flags = prot_flags(new_permissions);
-        process_memory_range_by_regions(
-            range,
-            |r, state| -> Result<bool, std::convert::Infallible> {
-                debug_assert_eq!(
-                    state,
-                    Win32_Memory::MEM_COMMIT,
-                    "Trying to change permissions on a non-committed region: {:p}-{:p}",
-                    r.start as *mut c_void,
-                    r.end as *mut c_void
-                );
-                let mut old_protect: u32 = 0;
-                Ok(unsafe {
-                    VirtualProtect(r.start as *mut c_void, r.len(), flags, &raw mut old_protect)
-                } != 0)
-            },
-        )
-        .expect("update_permissions failed");
-        Ok(())
-    }
-
-    fn reserved_pages(&self) -> impl Iterator<Item = &std::ops::Range<usize>> {
-        self.reserved_pages.iter()
-    }
-}
-
-impl litebox::platform::StdioProvider for WindowsUserland {
+impl<const ALIGN: usize> litebox::platform::StdioProvider for WindowsUserland<ALIGN> {
     fn read_from_stdin(&self, buf: &mut [u8]) -> Result<usize, litebox::platform::StdioReadError> {
         use std::io::Read as _;
         std::io::stdin().read(buf).map_err(|err| {
@@ -1901,40 +1827,6 @@ impl litebox::platform::StdioProvider for WindowsUserland {
             StdioStream::Stdout => std::io::stdout().is_terminal(),
             StdioStream::Stderr => std::io::stderr().is_terminal(),
         }
-    }
-}
-
-#[global_allocator]
-static SLAB_ALLOC: litebox::mm::allocator::SafeZoneAllocator<'static, 28, WindowsUserland> =
-    litebox::mm::allocator::SafeZoneAllocator::new();
-
-impl litebox::mm::allocator::MemoryProvider for WindowsUserland {
-    fn alloc(layout: &std::alloc::Layout) -> Option<(usize, usize)> {
-        let size = core::cmp::max(
-            layout.size().next_power_of_two(),
-            // Note `mmap` provides no guarantee of alignment, so we double the size to ensure we
-            // can always find a required chunk within the returned memory region.
-            core::cmp::max(layout.align(), 0x1000) << 1,
-        );
-
-        match unsafe {
-            VirtualAlloc2(
-                GetCurrentProcess(),
-                core::ptr::null_mut(),
-                size,
-                Win32_Memory::MEM_COMMIT | Win32_Memory::MEM_RESERVE,
-                Win32_Memory::PAGE_READWRITE,
-                core::ptr::null_mut(),
-                0,
-            )
-        } {
-            addr if addr.is_null() => None,
-            addr => Some((addr as usize, size)),
-        }
-    }
-
-    unsafe fn free(_addr: usize) {
-        unimplemented!("Memory deallocation is not implemented for Windows yet.");
     }
 }
 
@@ -2028,7 +1920,7 @@ impl ThreadContext<'_> {
     }
 }
 
-impl litebox::platform::SystemInfoProvider for WindowsUserland {
+impl<const ALIGN: usize> litebox::platform::SystemInfoProvider for WindowsUserland<ALIGN> {
     fn get_syscall_entry_point(&self) -> usize {
         syscall_callback as *const () as usize
     }
@@ -2046,7 +1938,9 @@ thread_local! {
 }
 
 /// WindowsUserland platform's thread-local storage implementation.
-unsafe impl litebox::platform::ThreadLocalStorageProvider for WindowsUserland {
+unsafe impl<const ALIGN: usize> litebox::platform::ThreadLocalStorageProvider
+    for WindowsUserland<ALIGN>
+{
     fn get_thread_local_storage() -> *mut () {
         PLATFORM_TLS.get()
     }
@@ -2056,7 +1950,7 @@ unsafe impl litebox::platform::ThreadLocalStorageProvider for WindowsUserland {
     }
 }
 
-impl litebox::platform::CrngProvider for WindowsUserland {
+impl<const ALIGN: usize> litebox::platform::CrngProvider for WindowsUserland<ALIGN> {
     fn fill_bytes_crng(&self, buf: &mut [u8]) {
         getrandom::fill(buf).expect("getrandom failed");
     }
@@ -2065,18 +1959,20 @@ impl litebox::platform::CrngProvider for WindowsUserland {
 /// Dummy `VmemPageFaultHandler`.
 ///
 /// Page faults are handled transparently by the host Windows kernel.
-/// Provided to satisfy trait bounds for `PageManager::handle_page_fault`.
-impl litebox::mm::linux::VmemPageFaultHandler for WindowsUserland {
+/// Provided to satisfy trait bounds for `MemoryManager::handle_page_fault`.
+impl<const ALIGN: usize> litebox_common_linux::vmem::VmemPageFaultHandler
+    for WindowsUserland<ALIGN>
+{
     unsafe fn handle_page_fault(
         &self,
         _fault_addr: usize,
-        _flags: litebox::mm::linux::VmFlags,
+        _flags: litebox_common_linux::vmem::VmFlags,
         _error_code: u64,
-    ) -> Result<(), litebox::mm::linux::PageFaultError> {
+    ) -> Result<(), litebox_common_linux::vmem::PageFaultError> {
         unreachable!("host kernel handles page faults for Windows userland")
     }
 
-    fn access_error(_error_code: u64, _flags: litebox::mm::linux::VmFlags) -> bool {
+    fn access_error(_error_code: u64, _flags: litebox_common_linux::vmem::VmFlags) -> bool {
         unreachable!("host kernel handles page faults for Windows userland")
     }
 }
@@ -2086,13 +1982,433 @@ mod tests {
     use core::sync::atomic::AtomicU32;
     use std::thread::sleep;
 
-    use crate::WindowsUserland;
-    use crate::process_memory_range_by_regions;
-    use litebox::platform::PageManagementProvider;
-    use litebox::platform::RawConstPointer;
+    use crate::{PAGE_SIZE, XsaveArea, XsaveLayout};
     use litebox::platform::RawMutex;
-    use litebox::platform::page_mgmt::FixedAddressBehavior;
-    use litebox::platform::page_mgmt::MemoryRegionPermissions;
+
+    #[test]
+    fn interrupt_capture_preserves_xstate_on_reuse() {
+        use litebox::shim::{ContinueOperation, EnterShim, ExceptionInfo};
+        use litebox_common_linux::PtRegs;
+        use std::cell::Cell;
+        use std::sync::atomic::Ordering;
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READ, PAGE_READWRITE, VirtualAlloc,
+            VirtualFree, VirtualProtect,
+        };
+
+        const TEST_VECTOR_QWORD: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+        const TEST_NEXT_VECTOR_QWORD: u64 = 0x3c3c_3c3c_3c3c_3c3c;
+        const TEST_MXCSR: u32 = 0x3f80;
+
+        #[unsafe(naked)]
+        unsafe extern "C" fn guest_entry() {
+            core::arch::naked_asm!(
+                "sub rsp, 40",
+                "mov DWORD PTR [rsp + 32], {mxcsr}",
+                "mov rax, {vector}",
+                "mov QWORD PTR [rsp], rax",
+                "mov QWORD PTR [rsp + 8], rax",
+                "mov QWORD PTR [rsp + 16], rax",
+                "mov QWORD PTR [rsp + 24], rax",
+                "ldmxcsr [rsp + 32]",
+                "movdqu xmm0, [rsp]",
+                "test rsi, rsi",
+                "jz 2f",
+                "vmovdqu ymm0, [rsp]",
+                "2:",
+                "add rsp, 40",
+                "jmp rbx",
+                mxcsr = const TEST_MXCSR,
+                vector = const TEST_VECTOR_QWORD,
+            );
+        }
+
+        #[unsafe(naked)]
+        unsafe extern "C" fn guest_after_interrupt() {
+            core::arch::naked_asm!(
+                // Change the state before reusing the interrupt capture buffer.
+                "sub rsp, 32",
+                "mov rax, {vector}",
+                "mov QWORD PTR [rsp], rax",
+                "mov QWORD PTR [rsp + 8], rax",
+                "mov QWORD PTR [rsp + 16], rax",
+                "mov QWORD PTR [rsp + 24], rax",
+                "movdqu xmm0, [rsp]",
+                "test rsi, rsi",
+                "jz 2f",
+                "vmovdqu ymm0, [rsp]",
+                "2:",
+                "add rsp, 32",
+                "jmp rbx",
+                vector = const TEST_NEXT_VECTOR_QWORD,
+            );
+        }
+
+        #[unsafe(naked)]
+        unsafe extern "C" fn guest_stop() {
+            core::arch::naked_asm!(
+                "jmp {syscall_callback}",
+                syscall_callback = sym crate::syscall_callback,
+            );
+        }
+
+        struct InterruptShim {
+            count: Cell<usize>,
+            avx: bool,
+        }
+
+        impl EnterShim for InterruptShim {
+            type ExecutionContext = PtRegs;
+
+            fn init(&self, _ctx: &mut PtRegs) -> ContinueOperation {
+                ContinueOperation::Resume
+            }
+
+            fn syscall(&self, _ctx: &mut PtRegs) -> ContinueOperation {
+                ContinueOperation::Terminate
+            }
+
+            fn exception(&self, _ctx: &mut PtRegs, info: &ExceptionInfo) -> ContinueOperation {
+                panic!("unexpected guest exception: {info:?}");
+            }
+
+            fn interrupt(&self, ctx: &mut PtRegs) -> ContinueOperation {
+                let expected = [0x5a, 0x3c][self.count.get()];
+                // SAFETY: The target has returned to the host; its saved context
+                // is not concurrently accessible while is_in_guest is false.
+                let context = unsafe {
+                    &mut *(*(*crate::get_tls_ptr().unwrap()).continue_context.get()).as_ptr()
+                };
+                assert_eq!(context.MxCsr, TEST_MXCSR);
+                // SAFETY: GetThreadContext and CopyContext initialized FltSave.
+                let legacy = unsafe { context.Anonymous.FltSave };
+                assert_eq!(
+                    legacy.XmmRegisters[0].Low,
+                    u64::from_le_bytes([expected; 8])
+                );
+                assert_eq!(
+                    legacy.XmmRegisters[0].High.cast_unsigned(),
+                    u64::from_le_bytes([expected; 8])
+                );
+                if self.avx {
+                    let mut length = 0;
+                    // SAFETY: The saved context has initialized AVX storage.
+                    let upper = unsafe {
+                        windows_sys::Win32::System::Diagnostics::Debug::LocateXStateFeature(
+                            context,
+                            2,
+                            &raw mut length,
+                        )
+                        .cast::<u8>()
+                    };
+                    assert!(!upper.is_null() && length >= 16);
+                    // SAFETY: The AVX component contains at least 16 initialized bytes.
+                    assert_eq!(
+                        unsafe { core::slice::from_raw_parts(upper, 16) },
+                        [expected; 16]
+                    );
+                }
+                let count = self.count.get() + 1;
+                self.count.set(count);
+                if count == 2 {
+                    return ContinueOperation::Terminate;
+                }
+                ctx.rip = ctx.r12;
+                ContinueOperation::Resume
+            }
+        }
+
+        // Place the spin loop outside this module so `is_in_ntdll_or_this`
+        // classifies its RIP as guest code and `interrupt` exercises case 4,
+        // which captures the live guest context and XSTATE.
+        // SAFETY: Allocate a private page, populate it while writable, then make
+        // it executable before starting the worker. The page outlives the worker.
+        let code = unsafe {
+            VirtualAlloc(
+                core::ptr::null(),
+                PAGE_SIZE,
+                MEM_COMMIT | MEM_RESERVE,
+                PAGE_READWRITE,
+            )
+        };
+        assert!(!code.is_null());
+        let _free = litebox::utils::defer(|| {
+            // SAFETY: The worker is joined before the uniquely owned page is freed.
+            assert_ne!(unsafe { VirtualFree(code, 0, MEM_RELEASE) }, 0);
+        });
+        // mov dword ptr [rdi], 1; pause; cmp dword ptr [r14], 0; je pause; jmp r13.
+        let instructions = [
+            0xc7_u8, 0x07, 1, 0, 0, 0, 0xf3, 0x90, 0x41, 0x83, 0x3e, 0, 0x74, 0xf8, 0x41, 0xff,
+            0xe5,
+        ];
+        // SAFETY: The page is writable and large enough for these instructions.
+        unsafe {
+            code.cast::<u8>()
+                .copy_from_nonoverlapping(instructions.as_ptr(), instructions.len());
+        };
+        let mut old_protection = 0;
+        // SAFETY: The page is exclusively owned and the worker has not started.
+        assert_ne!(
+            unsafe { VirtualProtect(code, PAGE_SIZE, PAGE_EXECUTE_READ, &raw mut old_protection) },
+            0
+        );
+        // SAFETY: Flush the newly populated executable page before running it.
+        assert_ne!(
+            unsafe {
+                windows_sys::Win32::System::Diagnostics::Debug::FlushInstructionCache(
+                    crate::GetCurrentProcess(),
+                    code,
+                    instructions.len(),
+                )
+            },
+            0
+        );
+
+        let code_address = code.addr();
+        // Capture 0x5a and then 0x3c into the same interrupt scratch context.
+        let ready = AtomicU32::new(0);
+        let stop = AtomicU32::new(0);
+        std::thread::scope(|scope| {
+            let _stop_worker = litebox::utils::defer(|| stop.store(1, Ordering::Release));
+            let timeout = std::time::Duration::from_secs(5);
+            let deadline = std::time::Instant::now() + timeout;
+            let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+            let ready_ref = &ready;
+            let stop_ref = &stop;
+            let worker = scope.spawn(move || {
+                crate::ensure_tls_index();
+                let shim = InterruptShim {
+                    count: Cell::new(0),
+                    avx: std::is_x86_feature_detected!("avx"),
+                };
+                let mut stack = [0_u128; 256];
+                let entry = guest_entry as *const () as usize;
+                let mut ctx = PtRegs {
+                    rip: entry,
+                    rcx: entry,
+                    rbx: code_address,
+                    rdi: core::ptr::from_ref(ready_ref).addr(),
+                    rsi: usize::from(shim.avx),
+                    r12: guest_after_interrupt as *const () as usize,
+                    r13: guest_stop as *const () as usize,
+                    r14: core::ptr::from_ref(stop_ref).addr(),
+                    rsp: stack.as_mut_ptr().wrapping_add(stack.len()).addr(),
+                    eflags: 0x202,
+                    ..Default::default()
+                };
+                let tls = crate::TlsState::new();
+                tls.guest_context_top
+                    .set(core::ptr::from_mut(&mut ctx).wrapping_add(1));
+                let mut thread_ctx = crate::ThreadContext {
+                    shim: &shim,
+                    ctx: &mut ctx,
+                    tls: &tls,
+                };
+                crate::ThreadHandle::run_with_handle(&tls, || {
+                    sender
+                        .send(
+                            crate::CURRENT_THREAD_HANDLE
+                                .with_borrow(|handle| handle.clone().unwrap()),
+                        )
+                        .unwrap();
+                    // SAFETY: The worker owns a live guest stack and TLS until termination.
+                    unsafe { crate::run_thread_arch(&mut thread_ctx, &tls) };
+                });
+                shim.count.get()
+            });
+            let handle = receiver.recv_timeout(timeout).expect("guest did not start");
+            for _ in 0..2 {
+                // The trampoline publishes readiness only after the new XSTATE
+                // value is live, so each capture has a deterministic expectation.
+                while ready.swap(0, Ordering::Acquire) == 0 {
+                    assert!(
+                        !worker.is_finished(),
+                        "guest exited before signaling readiness"
+                    );
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "guest readiness timed out"
+                    );
+                    std::thread::yield_now();
+                }
+                handle.interrupt(None);
+            }
+            while !worker.is_finished() {
+                assert!(std::time::Instant::now() < deadline, "guest exit timed out");
+                std::thread::yield_now();
+            }
+            assert_eq!(worker.join().unwrap(), 2);
+        });
+    }
+
+    #[test]
+    fn xsave_syscalls_preserve_state_across_resume_paths() {
+        use litebox::shim::{ContinueOperation, EnterShim, ExceptionInfo};
+        use litebox_common_linux::PtRegs;
+        use std::cell::Cell;
+
+        const TEST_CW: u16 = 0x077e;
+        const TEST_MXCSR: u32 = 0x3f80;
+        const TEST_VECTOR_QWORD: u64 = 0x5a5a_5a5a_5a5a_5a5a;
+        const X87_STATUS_INVALID_OPERATION: u16 = 1 << 0;
+        const X87_STATUS_EXCEPTION_SUMMARY: u16 = 1 << 7;
+
+        #[unsafe(naked)]
+        unsafe extern "C" fn guest_entry() {
+            core::arch::naked_asm!(
+                "stmxcsr [rsi]",
+                "fnstcw [rsi + 4]",
+                "sub rsp, 40",
+                "mov WORD PTR [rsp + 32], {control_word}",
+                "mov DWORD PTR [rsp + 36], {mxcsr}",
+                "mov rax, {vector}",
+                "mov QWORD PTR [rsp], rax",
+                "mov QWORD PTR [rsp + 8], rax",
+                "mov QWORD PTR [rsp + 16], rax",
+                "mov QWORD PTR [rsp + 24], rax",
+                "fldcw [rsp + 32]",
+                "ldmxcsr [rsp + 36]",
+                "movdqu xmm0, [rsp]",
+                "test rdi, rdi",
+                "jz 2f",
+                "vmovdqu ymm0, [rsp]",
+                "2:",
+                // Leave an unmasked invalid-operation exception pending.
+                "fldz",
+                "fldz",
+                "fdivp st(1), st(0)",
+                "add rsp, 40",
+                "lea rcx, [rip + 3f]",
+                "jmp {syscall_callback}",
+                "3:",
+                "lea rcx, [rip + 4f]",
+                "jmp {syscall_callback}",
+                "4:",
+                "lea rcx, [rip + 5f]",
+                "jmp {syscall_callback}",
+                "5:",
+                "pxor xmm0, xmm0",
+                "test rdi, rdi",
+                "jz 6f",
+                "vzeroall",
+                "6:",
+                "lea rcx, [rip + 7f]",
+                "jmp {syscall_callback}",
+                "7:",
+                "lea rcx, [rip + 8f]",
+                "jmp {syscall_callback}",
+                "8:",
+                "lea rcx, [rip + 9f]",
+                "jmp {syscall_callback}",
+                "9:",
+                "ud2",
+                control_word = const TEST_CW,
+                mxcsr = const TEST_MXCSR,
+                vector = const TEST_VECTOR_QWORD,
+                syscall_callback = sym crate::syscall_callback,
+            );
+        }
+
+        struct StateShim {
+            calls: Cell<usize>,
+            avx: bool,
+        }
+
+        impl EnterShim for StateShim {
+            type ExecutionContext = PtRegs;
+
+            fn init(&self, _ctx: &mut PtRegs) -> ContinueOperation {
+                ContinueOperation::Resume
+            }
+
+            fn syscall(&self, ctx: &mut PtRegs) -> ContinueOperation {
+                let pending_status = X87_STATUS_INVALID_OPERATION | X87_STATUS_EXCEPTION_SUMMARY;
+                let host_status: u16;
+                // SAFETY: FNSTSW only reads the current thread's x87 status word.
+                unsafe {
+                    core::arch::asm!(
+                        "fnstsw ax",
+                        lateout("ax") host_status,
+                        options(nomem, nostack, preserves_flags),
+                    );
+                }
+                assert_eq!(host_status & pending_status, 0);
+
+                let call = self.calls.get() + 1;
+                self.calls.set(call);
+                // SAFETY: This is the active guest's host callback; capture has finished.
+                let area = unsafe { &*(*crate::get_tls_ptr().unwrap()).guest_xsave_area.get() };
+                let legacy = area.materialized_legacy_area();
+                assert_eq!(legacy.control_word, TEST_CW);
+                assert_eq!(legacy.status_word & pending_status, pending_status);
+                assert_eq!(legacy.mxcsr, TEST_MXCSR);
+                let expected = if call >= 4 { 0 } else { 0x5a };
+                assert_eq!(legacy.xmm_registers[0], [expected; 16]);
+                if self.avx {
+                    let component = XsaveLayout::get()
+                        .components
+                        .iter()
+                        .find(|component| component.id == 2)
+                        .unwrap();
+                    if area.xstate_bv() & 4 != 0 {
+                        // SAFETY: The enabled AVX component contains YMM0's upper 16 bytes.
+                        let upper = unsafe {
+                            core::slice::from_raw_parts(area.as_ptr().add(component.offset), 16)
+                        };
+                        assert_eq!(upper, [expected; 16]);
+                    } else {
+                        assert_eq!(expected, 0);
+                    }
+                }
+                if call == 2 || call == 4 {
+                    // Force the guest to take the slower `NtContinue` resume path.
+                    ctx.rcx = 0;
+                }
+                if call == 6 {
+                    ContinueOperation::Terminate
+                } else {
+                    ContinueOperation::Resume
+                }
+            }
+
+            fn exception(&self, _ctx: &mut PtRegs, info: &ExceptionInfo) -> ContinueOperation {
+                panic!("unexpected guest exception: {info:?}");
+            }
+
+            fn interrupt(&self, _ctx: &mut PtRegs) -> ContinueOperation {
+                ContinueOperation::Resume
+            }
+        }
+
+        for fast_entry in [false, true] {
+            let shim = StateShim {
+                calls: Cell::new(0),
+                avx: std::is_x86_feature_detected!("avx"),
+            };
+            let mut stack = [0_u128; 256];
+            let mut initial_controls = [0_u32; 2];
+            let entry = guest_entry as *const () as usize;
+            let mut ctx = PtRegs {
+                rip: entry,
+                rcx: if fast_entry { entry } else { 0 },
+                rsp: stack.as_mut_ptr().wrapping_add(stack.len()).addr(),
+                rsi: initial_controls.as_mut_ptr().addr(),
+                rdi: usize::from(shim.avx),
+                eflags: 0x202,
+                ..Default::default()
+            };
+            crate::ensure_tls_index();
+            crate::run_thread_inner(&shim, &mut ctx);
+            assert_eq!(shim.calls.get(), 6);
+            assert_eq!(
+                initial_controls,
+                [
+                    XsaveArea::GUEST_INITIAL_MXCSR,
+                    u32::from(XsaveArea::GUEST_INITIAL_X87_CONTROL_WORD)
+                ]
+            );
+        }
+    }
 
     #[test]
     fn test_raw_mutex() {
@@ -2110,113 +2426,5 @@ mod tests {
         });
 
         assert!(mutex.block(0).is_ok());
-    }
-
-    #[test]
-    fn test_reserved_pages() {
-        let platform = WindowsUserland::new();
-        let reserved_pages: Vec<_> =
-            <WindowsUserland as PageManagementProvider<4096>>::reserved_pages(platform).collect();
-
-        // Check that the reserved pages are not empty
-        assert!(!reserved_pages.is_empty(), "No reserved pages found");
-
-        // Check that the reserved pages are in order and non-overlapping
-        let mut prev = 0;
-        for page in reserved_pages {
-            assert!(page.start >= prev);
-            assert!(page.end > page.start);
-            prev = page.end;
-        }
-    }
-
-    #[test]
-    fn test_page_provider() {
-        let collect_regions = |r| {
-            let mut regions = Vec::new();
-            process_memory_range_by_regions(
-                r,
-                |region, state| -> Result<bool, core::convert::Infallible> {
-                    regions.push((region, state));
-                    Ok(true)
-                },
-            )
-            .unwrap();
-            regions
-        };
-
-        let platform = WindowsUserland::new();
-        let system_allocation_granularity =
-            platform.sys_info.read().unwrap().dwAllocationGranularity as usize;
-        // Allocate some pages: it should reserve `system_allocation_granularity` bytes but only commit 0x1000 bytes
-        let addr = <WindowsUserland as PageManagementProvider<4096>>::allocate_pages(
-            platform,
-            0..0x1000,
-            MemoryRegionPermissions::WRITE,
-            false,
-            true,
-            FixedAddressBehavior::Hint,
-        )
-        .unwrap()
-        .as_usize();
-        assert_eq!(
-            collect_regions(addr..addr + system_allocation_granularity),
-            vec![
-                (
-                    addr..addr + 0x1000,
-                    windows_sys::Win32::System::Memory::MEM_COMMIT
-                ),
-                (
-                    addr + 0x1000..addr + system_allocation_granularity,
-                    windows_sys::Win32::System::Memory::MEM_RESERVE
-                ),
-            ]
-        );
-
-        assert!(system_allocation_granularity >= 0x1_0000);
-        // We should be able to allocate [addr + 0x8000, addr + 0x1_0000)
-        let addr2 = <WindowsUserland as PageManagementProvider<4096>>::allocate_pages(
-            platform,
-            (addr + 0x8000)..(addr + 0x1_0000),
-            MemoryRegionPermissions::WRITE,
-            false,
-            true,
-            FixedAddressBehavior::Hint,
-        )
-        .unwrap()
-        .as_usize();
-        // Even though `fixed_address` is false, we should still get the requested address if it's free.
-        assert_eq!(addr2, addr + 0x8000);
-        assert_eq!(
-            collect_regions(addr..addr + 0x1_0000),
-            vec![
-                (
-                    addr..addr + 0x1000,
-                    windows_sys::Win32::System::Memory::MEM_COMMIT
-                ),
-                (
-                    addr + 0x1000..addr + 0x8000,
-                    windows_sys::Win32::System::Memory::MEM_RESERVE
-                ),
-                (
-                    addr + 0x8000..addr + 0x1_0000,
-                    windows_sys::Win32::System::Memory::MEM_COMMIT
-                ),
-            ]
-        );
-
-        // Try to allocate [addr + 0x4000, addr + 0x1_0000), which overlaps with existing committed pages.
-        // OS should allocate a new region instead of the requested one (as `fixed_address` is false)
-        let addr3 = <WindowsUserland as PageManagementProvider<4096>>::allocate_pages(
-            platform,
-            (addr + 0x4000)..(addr + 0x1_0000),
-            MemoryRegionPermissions::WRITE,
-            false,
-            true,
-            FixedAddressBehavior::Hint,
-        )
-        .unwrap()
-        .as_usize();
-        assert_ne!(addr3, addr + 0x4000);
     }
 }

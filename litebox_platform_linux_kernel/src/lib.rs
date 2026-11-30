@@ -9,7 +9,7 @@
 use core::sync::atomic::AtomicU64;
 use core::{arch::asm, sync::atomic::AtomicU32};
 
-use litebox::mm::linux::PageRange;
+use litebox::mm::page::PageRange;
 use litebox::platform::RawPointerProvider;
 use litebox::platform::page_mgmt::FixedAddressBehavior;
 use litebox::platform::{
@@ -79,8 +79,8 @@ impl<Host: HostInterface> ArchSpecificProvider for LinuxKernel<Host> {
     ) -> Result<(), ArchSpecificError> {
         match reg {
             ArchSpecificRegister::FsBase => {
-                if litebox_common_linux::arch::is_valid_user_fs_base(val) {
-                    unsafe { litebox_common_linux::wrfsbase(val) };
+                if litebox::arch::x86_64::is_valid_user_fs_base(val) {
+                    unsafe { litebox::arch::x86_64::wrfsbase(val) };
                     Ok(())
                 } else {
                     Err(ArchSpecificError::RegisterUnpermittedValue)
@@ -99,7 +99,7 @@ impl<Host: HostInterface> ArchSpecificProvider for LinuxKernel<Host> {
         reg: &ArchSpecificRegister,
     ) -> Result<usize, ArchSpecificError> {
         match reg {
-            ArchSpecificRegister::FsBase => Ok(unsafe { litebox_common_linux::rdfsbase() }),
+            ArchSpecificRegister::FsBase => Ok(unsafe { litebox::arch::x86_64::rdfsbase() }),
             ArchSpecificRegister::GsBase => {
                 // See https://github.com/microsoft/litebox/pull/806#discussion_r3210873538
                 unimplemented!()
@@ -403,40 +403,109 @@ pub trait HostInterface: 'static {
     fn log(msg: &str);
 }
 
+litebox::define_page_reservation!(LinuxKernelReservation);
+
 impl<Host: HostInterface, const ALIGN: usize> PageManagementProvider<ALIGN> for LinuxKernel<Host> {
+    type Reservations = litebox::platform::common_providers::reservations::NoTrackedReservations<
+        ALIGN,
+        LinuxKernelReservation<ALIGN>,
+    >;
+
     const TASK_ADDR_MIN: usize = 0x1_0000; // default linux config
     const TASK_ADDR_MAX: usize = 0x7FFF_FFFF_F000; // (1 << 47) - PAGE_SIZE;
+    const HINT_PLACEMENT_BEHAVIOR: litebox::platform::page_mgmt::HintPlacementBehavior =
+        litebox::platform::page_mgmt::HintPlacementBehavior::Exact;
 
-    fn allocate_pages(
+    unsafe fn commit_pages<'reservation, Reservations>(
         &self,
+        _covering_reservations: impl FnOnce() -> Reservations,
+        range: core::ops::Range<usize>,
+        permissions: litebox::platform::page_mgmt::MemoryRegionPermissions,
+        populate_pages_immediately: bool,
+    ) -> Result<UserMutPtr<u8>, litebox::platform::page_mgmt::AllocationError>
+    where
+        Reservations: Iterator<Item = &'reservation LinuxKernelReservation<ALIGN>>,
+        LinuxKernelReservation<ALIGN>: 'reservation,
+    {
+        let range = PageRange::new(range.start, range.end)
+            .ok_or(litebox::platform::page_mgmt::AllocationError::Unaligned)?;
+        let flags =
+            litebox_common_linux::vmem::VmFlags::from_bits(permissions.bits().into()).unwrap();
+        unsafe { self.page_table.mprotect_pages(range, flags) }
+            .expect("failed to protect committed pages");
+        self.page_table
+            .map_pages(range, flags, populate_pages_immediately)
+    }
+
+    unsafe fn reserve_and_commit_pages<Reservations>(
+        &self,
+        replaced_reservations: impl FnOnce() -> Reservations,
         suggested_range: core::ops::Range<usize>,
         initial_permissions: litebox::platform::page_mgmt::MemoryRegionPermissions,
         can_grow_down: bool,
         populate_pages_immediately: bool,
         fixed_address_behavior: FixedAddressBehavior,
-    ) -> Result<Self::RawMutPointer<u8>, litebox::platform::page_mgmt::AllocationError> {
+    ) -> Result<
+        litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>,
+        litebox::platform::page_mgmt::AllocationError,
+    >
+    where
+        Reservations: Iterator<Item = litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>>,
+    {
+        debug_assert!(
+            suggested_range.end <= <Self as PageManagementProvider<ALIGN>>::TASK_ADDR_MAX
+        );
+        if !suggested_range
+            .start
+            .is_multiple_of(<Self as PageManagementProvider<ALIGN>>::RESERVATION_ALIGNMENT)
+            || !suggested_range.end.is_multiple_of(ALIGN)
+            || suggested_range.is_empty()
+        {
+            return Err(litebox::platform::page_mgmt::AllocationError::Unaligned);
+        }
+        if suggested_range.start == 0
+            && matches!(fixed_address_behavior, FixedAddressBehavior::Hint(_))
+        {
+            return Err(litebox::platform::page_mgmt::AllocationError::UnsupportedByPlatform);
+        }
         let range = PageRange::new(suggested_range.start, suggested_range.end)
             .ok_or(litebox::platform::page_mgmt::AllocationError::Unaligned)?;
         match fixed_address_behavior {
-            FixedAddressBehavior::Hint | FixedAddressBehavior::NoReplace => {}
+            FixedAddressBehavior::Hint(_) | FixedAddressBehavior::NoReplace => {}
             FixedAddressBehavior::Replace => {
                 // Clear the existing mappings first.
-                unsafe { self.page_table.unmap_pages(range, true).unwrap() };
+                unsafe { self.page_table.unmap_pages(range, true) }
+                    .map_err(|_| litebox::platform::page_mgmt::AllocationError::Unaligned)?;
+                replaced_reservations().for_each(drop);
             }
         }
         let flags = u32::from(initial_permissions.bits())
             | if can_grow_down {
-                litebox::mm::linux::VmFlags::VM_GROWSDOWN.bits()
+                litebox_common_linux::vmem::VmFlags::VM_GROWSDOWN.bits()
             } else {
                 0
             };
-        let flags = litebox::mm::linux::VmFlags::from_bits(flags).unwrap();
-        Ok(self
-            .page_table
-            .map_pages(range, flags, populate_pages_immediately))
+        let flags = litebox_common_linux::vmem::VmFlags::from_bits(flags).unwrap();
+        self.page_table
+            .map_pages(range, flags, populate_pages_immediately)?;
+        // SAFETY: The page table now exclusively owns this exact aligned extent.
+        Ok(unsafe { LinuxKernelReservation::new(suggested_range) })
     }
 
-    unsafe fn deallocate_pages(
+    unsafe fn decommit_pages<'reservation, Reservations>(
+        &self,
+        _covering_reservations: impl FnOnce() -> Reservations,
+        range: core::ops::Range<usize>,
+    ) -> Result<(), litebox::platform::page_mgmt::DeallocationError>
+    where
+        Reservations: Iterator<Item = &'reservation LinuxKernelReservation<ALIGN>>,
+        LinuxKernelReservation<ALIGN>: 'reservation,
+    {
+        // SAFETY: Releasing kernel pages only frees backing; the caller retains the reservation.
+        unsafe { <Self as PageManagementProvider<ALIGN>>::release_pages(self, range) }
+    }
+
+    unsafe fn release_pages(
         &self,
         range: core::ops::Range<usize>,
     ) -> Result<(), litebox::platform::page_mgmt::DeallocationError> {
@@ -445,53 +514,65 @@ impl<Host: HostInterface, const ALIGN: usize> PageManagementProvider<ALIGN> for 
         unsafe { self.page_table.unmap_pages(range, true) }
     }
 
-    unsafe fn remap_pages(
+    unsafe fn try_remap_pages<Reservations>(
         &self,
+        source_reservations: impl FnOnce() -> Reservations,
         old_range: core::ops::Range<usize>,
         new_range: core::ops::Range<usize>,
         _permissions: litebox::platform::page_mgmt::MemoryRegionPermissions,
-    ) -> Result<UserMutPtr<u8>, litebox::platform::page_mgmt::RemapError> {
+    ) -> Result<
+        litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>,
+        litebox::platform::page_mgmt::RemapError,
+    >
+    where
+        Reservations: Iterator<Item = litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>>,
+    {
         let old_range = PageRange::new(old_range.start, old_range.end)
             .ok_or(litebox::platform::page_mgmt::RemapError::Unaligned)?;
         let new_range = PageRange::new(new_range.start, new_range.end)
             .ok_or(litebox::platform::page_mgmt::RemapError::Unaligned)?;
-        if old_range.start.max(new_range.start) < old_range.end.min(new_range.end) {
+        if old_range.start().max(new_range.start()) < old_range.end().min(new_range.end()) {
             return Err(litebox::platform::page_mgmt::RemapError::Overlapping);
         }
-        unsafe { self.page_table.remap_pages(old_range, new_range) }
+        unsafe { self.page_table.remap_pages(old_range, new_range) }?;
+        source_reservations().for_each(drop);
+        // SAFETY: Remapping transferred ownership to this exact destination extent.
+        Ok(unsafe { LinuxKernelReservation::new(new_range.into()) })
     }
 
-    unsafe fn update_permissions(
+    unsafe fn protect_pages<'reservation, Reservations>(
         &self,
+        _covering_reservations: impl FnOnce() -> Reservations,
         range: core::ops::Range<usize>,
         new_permissions: litebox::platform::page_mgmt::MemoryRegionPermissions,
-    ) -> Result<(), litebox::platform::page_mgmt::PermissionUpdateError> {
+    ) -> Result<(), litebox::platform::page_mgmt::PermissionUpdateError>
+    where
+        Reservations:
+            Iterator<Item = &'reservation litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>>,
+        litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>: 'reservation,
+    {
         let range = PageRange::new(range.start, range.end)
             .ok_or(litebox::platform::page_mgmt::PermissionUpdateError::Unaligned)?;
         let new_flags =
-            litebox::mm::linux::VmFlags::from_bits(new_permissions.bits().into()).unwrap();
+            litebox_common_linux::vmem::VmFlags::from_bits(new_permissions.bits().into()).unwrap();
         unsafe { self.page_table.mprotect_pages(range, new_flags) }
-    }
-
-    fn reserved_pages(&self) -> impl Iterator<Item = &core::ops::Range<usize>> {
-        core::iter::empty()
     }
 }
 
-impl<Host: HostInterface> litebox::mm::linux::VmemPageFaultHandler for LinuxKernel<Host> {
+impl<Host: HostInterface> litebox_common_linux::vmem::VmemPageFaultHandler for LinuxKernel<Host> {
     unsafe fn handle_page_fault(
         &self,
         fault_addr: usize,
-        flags: litebox::mm::linux::VmFlags,
+        flags: litebox_common_linux::vmem::VmFlags,
         error_code: u64,
-    ) -> Result<(), litebox::mm::linux::PageFaultError> {
+    ) -> Result<(), litebox_common_linux::vmem::PageFaultError> {
         unsafe {
             self.page_table
                 .handle_page_fault(fault_addr, flags, error_code)
         }
     }
 
-    fn access_error(error_code: u64, flags: litebox::mm::linux::VmFlags) -> bool {
+    fn access_error(error_code: u64, flags: litebox_common_linux::vmem::VmFlags) -> bool {
         mm::PageTable::<4096>::access_error(error_code, flags)
     }
 }

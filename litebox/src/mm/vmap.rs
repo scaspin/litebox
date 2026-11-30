@@ -1,16 +1,12 @@
 // Copyright (c) Microsoft Corporation.
 // Licensed under the MIT license.
 
-use litebox::platform::page_mgmt::MemoryRegionPermissions;
+use crate::platform::page_mgmt::MemoryRegionPermissions;
 use thiserror::Error;
 
 /// A provider to map and unmap physical pages with virtually contiguous addresses.
 ///
 /// `ALIGN`: The page frame size.
-///
-/// This provider exists to service [`crate::physical_pointers::PhysMutPtr`] and
-/// [`crate::physical_pointers::PhysConstPtr`]. It can benefit other modules which need
-/// Linux kernel's `vmap()` and `vunmap()` functionalities (e.g., HVCI/HEKI, drivers).
 ///
 /// # Safety
 ///
@@ -115,29 +111,13 @@ pub unsafe trait VmapManager<const ALIGN: usize> {
     ) -> Result<(), PhysPointerError>;
 }
 
-/// A type-level handle to a platform-global [`VmapManager`].
-///
-/// `PhysMutPtr` and `PhysConstPtr` carry their provider as a type parameter
-/// (`PhantomData<P>`), so they cannot hold a live `&VmapManager`. This trait
-/// is the minimum surface that lets such a `PhantomData`-only carrier reach
-/// the live manager: each platform implements this on a small unit struct
-/// (e.g., `Vmap`) and points `manager()` at its global
-/// platform singleton.
-pub trait GlobalVmapManager<const ALIGN: usize>: 'static {
-    /// The concrete `VmapManager` this marker resolves to.
-    type Manager: VmapManager<ALIGN> + 'static;
-
-    /// Return the global manager instance for this platform.
-    fn manager() -> &'static Self::Manager;
-}
-
 /// Data structure representing a physical address with page alignment.
 ///
-/// Currently, this is an alias to `crate::mm::linux::NonZeroAddress`. This might change if
+/// Currently, this is an alias to [`crate::mm::page::NonZeroAddress`]. This might change if
 /// we selectively conduct sanity checks based on whether an address is virtual or physical
 /// (e.g., whether a virtual address is canonical, whether a physical address is tagged with
 /// a valid key ID, etc.).
-pub type PhysPageAddr<const ALIGN: usize> = litebox::mm::linux::NonZeroAddress<ALIGN>;
+pub type PhysPageAddr<const ALIGN: usize> = crate::mm::page::NonZeroAddress<ALIGN>;
 
 /// Data structure for an array of physical page addresses which are virtually contiguous.
 pub type PhysPageAddrArray<const ALIGN: usize> = [PhysPageAddr<ALIGN>];
@@ -179,7 +159,7 @@ impl PhysPageMapInfo for NoopPhysPageMapInfo {
 
 bitflags::bitflags! {
     /// Physical page map permissions which is a restricted version of
-    /// [`litebox::platform::page_mgmt::MemoryRegionPermissions`].
+    /// [`crate::platform::page_mgmt::MemoryRegionPermissions`].
     ///
     /// This module only supports READ and WRITE permissions. Both EXECUTE and SHARED
     /// permissions are explicitly prohibited.

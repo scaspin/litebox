@@ -8,7 +8,8 @@
 use core::arch::{asm, naked_asm};
 use core::sync::atomic::{AtomicBool, Ordering};
 use litebox_platform_lvbs::{
-    arch::{enable_extended_states, enable_fsgsbase, enable_smep_smap, instrs::hlt_loop},
+    arch::{enable_extended_states, enable_fsgsbase, enable_smep_smap, enable_umip},
+    crash_log::crash_logger,
     host::{
         bootparam::save_boot_info,
         per_cpu_variables::{
@@ -21,25 +22,6 @@ use litebox_platform_lvbs::{
 use x86_64::VirtAddr;
 use x86_64::structures::paging::PageTableFlags;
 
-/// `log` backend that forwards to the serial console.
-struct HostLogger;
-
-impl log::Log for HostLogger {
-    fn enabled(&self, _metadata: &log::Metadata) -> bool {
-        true
-    }
-
-    fn log(&self, record: &log::Record) {
-        let mut buf: arrayvec::ArrayString<1024> = arrayvec::ArrayString::new();
-        let _ = litebox_util_log::format_record(&mut buf, record);
-        litebox_platform_lvbs::arch::ioport::serial_print_string(&buf);
-    }
-
-    fn flush(&self) {}
-}
-
-static HOST_LOGGER: HostLogger = HostLogger;
-
 /// Spinlock protecting the shared AP boot stack (`VTL1_KERNEL_STACK_PAGE`).
 ///
 /// All APs receive the same initial RSP via `hvcall_enable_vp_vtl`. VTL0
@@ -47,13 +29,6 @@ static HOST_LOGGER: HostLogger = HostLogger;
 /// Each AP spin-acquires this lock before touching the boot stack, and
 /// releases it after switching to its own heap-allocated per-CPU kernel stack.
 static AP_BOOT_STACK_LOCK: AtomicBool = AtomicBool::new(false);
-
-/// Release the AP boot stack spinlock.
-///
-/// Called after the current core has switched RSP to its per-CPU kernel stack.
-extern "C" fn release_boot_stack_lock() {
-    AP_BOOT_STACK_LOCK.store(false, Ordering::Release);
-}
 
 /// ELF64 relocation entry
 #[repr(C)]
@@ -208,9 +183,10 @@ unsafe fn apply_relocations() {
 /// │ Phase 2 – Base page table with DEP (Platform::new, lib.rs)          │
 /// │                                                                     │
 /// │ Heap is now available (seeded from the 16 MiB Phase 1 window).      │
-/// │ Allocate a fresh PML4 from the heap. Map ALL 128 MiB of VTL1        │
-/// │ memory with NX (no-execute) by default; mark only .text and         │
-/// │ .hvcall_page executable. Enable EFER.NXE, then load the new CR3.    │
+/// │ Allocate a fresh PML4 from the heap. Map VTL1 memory except the     │
+/// │ vault reservation, with NX by default; mark only .text and          │
+/// │ .hvcall_page executable, and .rodata read-only. Enable EFER.NXE,    │
+/// │ load the new CR3, then enable CR0.WP.                               │
 /// │                                                                     │
 /// │ The page table pages themselves are allocated from the heap         │
 /// │ (within 16 MiB) — we never need to ACCESS memory beyond 16 MiB      │
@@ -240,12 +216,19 @@ unsafe fn apply_relocations() {
 /// stack page (pages 14–15), preserving all 8 PTE pages for the high-canonical
 /// mapping and covering the full 16 MiB.
 ///
-/// ## Page table pages used
+/// ## Boot pages used
 ///
-/// | page | constant              | purpose                                |
-/// |------|-----------------------|----------------------------------------|
-/// | 14   | `VTL1_REMAP_PDPT_PAGE`| PDPT for the high-canonical PML4 entry |
-/// | 15   | `VTL1_REMAP_PDE_PAGE` | PDE pointing to PTE pages 5–12         |
+/// | Pages           | Constant                | Purpose                               |
+/// |-----------------|-------------------------|---------------------------------------|
+/// | 14              | `VTL1_REMAP_PDPT_PAGE`  | PDPT for the high-canonical PML4 entry|
+/// | 15              | `VTL1_REMAP_PDE_PAGE`   | PDE pointing to PTE pages 5–12        |
+/// | 16              | `VTL1_VAULT_START_PAGE` | Vault PRK                             |
+/// | 17–80 (debug)   |                         | Vault stacks (4 slots × 16 pages)     |
+/// | 17–32 (release) |                         | Vault stacks (4 slots × 4 pages)      |
+///
+/// Stack ranges are for the default 4 slots; the `vault-slots-*` features add
+/// slots. Vault pages are cleared during boot and excluded from the Phase 2
+/// mapping and allocator; only the vault page tables map them.
 ///
 /// ## Algorithm
 ///
@@ -336,23 +319,19 @@ unsafe fn remap_to_high_canonical() -> ! {
 }
 
 /// Trampoline executed at the high-canonical address after Phase 1 remap.
-///
-/// Adjusts RSP from low-canonical (PA-based) to high-canonical, re-applies
-/// ELF relocations for the final link address, and tail-jumps to
-/// `common_start` with `is_bsp = true`.
 #[unsafe(naked)]
 unsafe extern "C" fn high_canonical_trampoline() -> ! {
     // 1. Adjust RSP from low-canonical (PA-based) to high-canonical.
     // 2. Phase 1b: Re-apply ELF relocations so every GOT slot now points to
     //    high-canonical VAs (addend + memory_base + KERNEL_OFFSET).
-    // 3. Set edi = 1 (is_bsp = true) and tail-jump to common_start.
+    // 3. Set edi = 1 (is_bsp = true) and call common_start.
     naked_asm!(
         "mov rax, {offset}",
         "add rsp, rax",
         "and rsp, -16",
         "call {apply_reloc}",
         "mov edi, 1",
-        "jmp {common_start}",
+        "call {common_start}",
         offset = const KERNEL_OFFSET,
         apply_reloc = sym apply_relocations,
         common_start = sym common_start,
@@ -384,10 +363,16 @@ pub unsafe extern "C" fn _ap_start() -> ! {
         "3:",
         // This AP has acquired the lock and exclusively owns the boot stack.
         "xor edi, edi", // is_bsp = false
-        "jmp {common_start}",
+        "call {common_start}",
         lock = sym AP_BOOT_STACK_LOCK,
         common_start = sym common_start,
     );
+}
+
+#[inline(never)]
+unsafe extern "C" fn finalize_stack_switch_and_start_kernel(is_bsp: bool) -> ! {
+    AP_BOOT_STACK_LOCK.store(false, Ordering::Release);
+    unsafe { kernel_main(is_bsp) }
 }
 
 /// Shared boot path for BSP and AP cores.
@@ -407,27 +392,19 @@ unsafe extern "C" fn common_start(is_bsp: bool) -> ! {
 
     init_per_cpu_variables();
 
-    // Switch to the kernel stack and tail-call kernel_main with is_bsp
+    // Switch to the per-CPU kernel stack and continue startup with is_bsp.
     let is_bsp_u32 = u32::from(is_bsp);
     unsafe {
         asm!(
             // Now use this core's heap-allocated kernel stack.
             "mov rsp, gs:[{kernel_sp_off}]",
-            // The boot stack is no longer in use. Release the AP boot stack
-            // spinlock so the next AP can proceed. For the BSP this is a
-            // harmless no-op (the lock was never held).
-            "push rdi",
-            "call {release_lock}",
-            "pop rdi",
-            "call {kernel_main}",
+            "call {switch_stack_and_start_kernel}",
             kernel_sp_off = const { PerCpuVariablesAsm::kernel_stack_ptr_offset() },
             in("edi") is_bsp_u32,
-            release_lock = sym release_boot_stack_lock,
-            kernel_main = sym kernel_main,
+            switch_stack_and_start_kernel = sym finalize_stack_switch_and_start_kernel,
+            options(noreturn),
         );
     }
-
-    hlt_loop()
 }
 
 /// BSP-only entry point.
@@ -452,7 +429,7 @@ pub unsafe extern "C" fn _start(possible_cpus: u64, mem_pa: u64, mem_size: u64) 
 
 unsafe extern "C" fn kernel_main(is_bsp: bool) -> ! {
     if is_bsp {
-        let _ = log::set_logger(&HOST_LOGGER);
+        log::set_logger(crash_logger()).expect("Logger is already set");
         #[cfg(debug_assertions)]
         log::set_max_level(log::LevelFilter::Debug);
         #[cfg(not(debug_assertions))]
@@ -466,6 +443,8 @@ unsafe extern "C" fn kernel_main(is_bsp: bool) -> ! {
     let platform = litebox_runner_lvbs::init(is_bsp);
 
     enable_smep_smap();
+    enable_umip(is_bsp);
+    litebox_platform_lvbs::arch::spec_ctrl::init(is_bsp);
 
     litebox_runner_lvbs::run(platform)
 }

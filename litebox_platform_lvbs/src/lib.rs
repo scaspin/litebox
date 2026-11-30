@@ -6,9 +6,14 @@
 #![cfg(target_arch = "x86_64")]
 #![no_std]
 
-use crate::host::per_cpu_variables::PerCpuVariablesAsm;
+use crate::host::per_cpu_variables::{PerCpuVariablesAsm, with_per_cpu_variables};
+use alloc::sync::Arc;
 use core::sync::atomic::AtomicU32;
 use hashbrown::HashMap;
+use litebox::mm::page::PageRange;
+use litebox::mm::vmap::{
+    PhysPageAddrArray, PhysPageMapInfo, PhysPageMapPermissions, PhysPointerError, VmapManager,
+};
 use litebox::platform::{
     ArchSpecificError, ArchSpecificProvider, ArchSpecificRegister, IPInterfaceProvider,
     ImmediatelyWokenUp, PageManagementProvider, RawMutex as _, RawMutexProvider,
@@ -16,16 +21,10 @@ use litebox::platform::{
     page_mgmt::DeallocationError,
 };
 use litebox::{
-    mm::linux::{PAGE_SIZE, PageRange},
-    platform::page_mgmt::FixedAddressBehavior,
-    shim::ContinueOperation,
-    utils::TruncateExt,
+    platform::page_mgmt::FixedAddressBehavior, shim::ContinueOperation, utils::TruncateExt,
 };
 use litebox_common_linux::errno::Errno;
-use litebox_common_linux::vmap::{
-    GlobalVmapManager, PhysPageAddrArray, PhysPageMapInfo, PhysPageMapPermissions,
-    PhysPointerError, VmapManager,
-};
+use litebox_common_lvbs::PAGE_SIZE;
 use x86_64::{
     VirtAddr,
     structures::paging::{
@@ -40,6 +39,7 @@ use crate::mm::vmap::vmap_allocator;
 extern crate alloc;
 
 pub mod arch;
+pub mod crash_log;
 pub mod host;
 pub mod mm;
 pub mod mshv;
@@ -86,6 +86,7 @@ pub const BASE_PAGE_TABLE_ID: usize = 0;
 //                         │ VA = PA + KERNEL_OFFSET         │
 //  0xFFFF_E200_0000_0000  ├─────────────────────────────────┤ ← KERNEL_OFFSET
 //                         │ guard gap (1 TiB)               │
+//  0xFFFF_E100_0000_0000  │  vault pages (vault PT only)    │ ← VAULT_BASE
 //  0xFFFF_E0FF_FFFF_F000  ├─────────────────────────────────┤ ← VMAP_END
 //                         │ vmap region (32 TiB)            │
 //                         │ non-contiguous PA→VA mappings   │
@@ -117,8 +118,9 @@ pub const BASE_PAGE_TABLE_ID: usize = 0;
 // at KERNEL_OFFSET.
 //
 // The VTL1 kernel region at the top of the address space maps the
-// entire VTL1 kernel via PA + KERNEL_OFFSET. A 1 TiB guard gap
-// separates it from the vmap region.
+// VTL1 kernel via PA + KERNEL_OFFSET, excluding boot-reserved vault frames.
+// A 1 TiB guard gap separates it from the vmap region. Vault pages sit in the gap, mapped
+// only in the vault page tables (see `vault`).
 
 /// Offset added to any physical address to obtain the corresponding kernel
 /// virtual address in the high-canonical direct map.
@@ -148,6 +150,38 @@ const USER_ADDR_MAX: usize = 0x0000_7FFF_FFFF_F000;
 /// <https://cateee.net/lkddb/web-lkddb/LSM_MMAP_MIN_ADDR.html>
 const USER_ADDR_MIN: usize = 0x0000_0000_0001_0000;
 
+/// Provide access to a page table
+pub struct PageTableHandle<'a>(PageTableHandleInner<'a>);
+
+enum PageTableHandleInner<'a> {
+    Base(&'a mm::PageTable<PAGE_SIZE>),
+    Task(Arc<mm::PageTable<PAGE_SIZE>>),
+}
+
+impl<'a> PageTableHandle<'a> {
+    #[inline]
+    fn base(page_table: &'a mm::PageTable<PAGE_SIZE>) -> Self {
+        Self(PageTableHandleInner::Base(page_table))
+    }
+
+    #[inline]
+    fn task(page_table: Arc<mm::PageTable<PAGE_SIZE>>) -> Self {
+        Self(PageTableHandleInner::Task(page_table))
+    }
+}
+
+impl core::ops::Deref for PageTableHandle<'_> {
+    type Target = mm::PageTable<PAGE_SIZE>;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        match &self.0 {
+            PageTableHandleInner::Base(page_table) => page_table,
+            PageTableHandleInner::Task(page_table) => page_table,
+        }
+    }
+}
+
 /// Manages base and task page tables.
 ///
 /// This struct maintains:
@@ -166,12 +200,12 @@ const USER_ADDR_MIN: usize = 0x0000_0000_0001_0000;
 /// Future work could implement KPTI-style isolation to reduce the kernel attack surface
 /// exposed to user TAs, mitigating potential side-channel attacks.
 pub struct PageTableManager {
-    /// The base page table, containing only VTL1 kernel mappings (no user-space).
+    /// The base (kernel) page table; lives for the kernel's lifetime and is never dropped.
     base_page_table: mm::PageTable<PAGE_SIZE>,
     /// Cached physical frame of the base page table (for fast CR3 comparison).
     base_page_table_frame: PhysFrame<Size4KiB>,
     /// Task page tables keyed by their P4 frame start address (the page table ID).
-    task_page_tables: spin::Mutex<HashMap<usize, alloc::boxed::Box<mm::PageTable<PAGE_SIZE>>>>,
+    task_page_tables: spin::RwLock<HashMap<usize, Arc<mm::PageTable<PAGE_SIZE>>>>,
 }
 
 impl PageTableManager {
@@ -186,48 +220,47 @@ impl PageTableManager {
         Self {
             base_page_table: base_pt,
             base_page_table_frame: base_frame,
-            task_page_tables: spin::Mutex::new(HashMap::new()),
+            task_page_tables: spin::RwLock::new(HashMap::new()),
         }
     }
 
-    /// Returns a reference to the current page table based on the CR3 register.
+    /// Returns a handle to the current page table.
     ///
-    /// This reads the current CR3 value and finds the matching page table.
-    /// If CR3 matches the base page table, returns that. Otherwise, it
-    /// looks up the task page table by physical frame.
+    /// This returns the base page table or the task page table retained by the
+    /// current core.
     ///
     /// # Panics
     ///
-    /// Panics if CR3 contains an unknown page table address (should never happen
-    /// in normal operation).
+    /// Panics if CR3 does not match the current core's retained page table.
     #[inline]
-    pub fn current_page_table(&self) -> &mm::PageTable<PAGE_SIZE> {
+    pub fn current_page_table(&self) -> PageTableHandle<'_> {
         let (cr3_frame, _) = x86_64::registers::control::Cr3::read();
 
-        // Fast path: check base page table first (most common case)
         if self.base_page_table_frame == cr3_frame {
-            return &self.base_page_table;
+            return PageTableHandle::base(&self.base_page_table);
         }
 
         let cr3_id: usize = cr3_frame.start_address().as_u64().trunc();
-        let task_pts = self.task_page_tables.lock();
-        if let Some(pt) = task_pts.get(&cr3_id) {
-            // SAFETY: Three invariants guarantee this reference remains valid:
-            // 1. The PageTable is Box-allocated, so HashMap rehashing does not
-            //    move the PageTable itself (only the Box pointer moves).
-            // 2. This page table is the current CR3, so `delete_task_page_table`
-            //    will refuse to remove it (returns EBUSY).
-            // 3. The PageTableManager is 'static, so neither it nor the HashMap
-            //    will be deallocated.
-            let pt_ref: &mm::PageTable<PAGE_SIZE> = pt;
-            return unsafe { &*core::ptr::from_ref(pt_ref) };
+        if let Some(pt) = with_per_cpu_variables(|pcv| pcv.active_page_table(cr3_id)) {
+            return PageTableHandle::task(pt);
         }
 
-        // CR3 doesn't match any known page table - this shouldn't happen
         unreachable!(
-            "CR3 contains unknown page table: {:?}",
+            "CR3 does not match the per-CPU page table: {:?}",
             cr3_frame.start_address()
         );
+    }
+
+    /// Returns an owning handle to a registered task page table.
+    ///
+    /// The table remains alive while this handle exists.
+    pub fn task_page_table(&self, task_pt_id: usize) -> Result<PageTableHandle<'_>, Errno> {
+        if task_pt_id == BASE_PAGE_TABLE_ID {
+            return Err(Errno::EINVAL);
+        }
+        let task_pts = self.task_page_tables.read();
+        let page_table = Arc::clone(task_pts.get(&task_pt_id).ok_or(Errno::ENOENT)?);
+        Ok(PageTableHandle::task(page_table))
     }
 
     /// Returns the ID of the current page table based on the CR3 register.
@@ -268,7 +301,16 @@ impl PageTableManager {
     ///   after the switch (including the code being executed and stack)
     /// - No references to user-space memory are held across the switch
     pub unsafe fn load_base(&self) {
-        self.base_page_table.load();
+        let previous = x86_64::instructions::interrupts::without_interrupts(|| {
+            // Replace the per-CPU owner only after CR3 stops referencing it.
+            self.base_page_table.load();
+            with_per_cpu_variables(|pcv| {
+                // Safety: CR3 now references the base page table and interrupts are disabled.
+                unsafe { pcv.replace_active_page_table(None) }
+            })
+        });
+        // Last-owner reclamation must run with IRQs enabled.
+        drop(previous);
     }
 
     /// Loads the specified task page table by updating CR3.
@@ -291,13 +333,22 @@ impl PageTableManager {
             return Err(Errno::EINVAL);
         }
 
-        let task_pts = self.task_page_tables.lock();
-        if let Some(pt) = task_pts.get(&task_pt_id) {
+        let pt = {
+            let task_pts = self.task_page_tables.read();
+            Arc::clone(task_pts.get(&task_pt_id).ok_or(Errno::ENOENT)?)
+        };
+
+        let previous = x86_64::instructions::interrupts::without_interrupts(|| {
+            // Replace the per-CPU owner only after CR3 stops referencing it.
             pt.load();
-            Ok(())
-        } else {
-            Err(Errno::ENOENT)
-        }
+            with_per_cpu_variables(|pcv| {
+                // Safety: CR3 now references `pt` and interrupts are disabled.
+                unsafe { pcv.replace_active_page_table(Some((task_pt_id, pt))) }
+            })
+        });
+        // Last-owner reclamation must run with IRQs enabled.
+        drop(previous);
+        Ok(())
     }
 
     /// Creates a new task page table and returns its ID.
@@ -312,74 +363,40 @@ impl PageTableManager {
     /// The ID of the newly created task page table (its P4 frame start address),
     /// or `Err(Errno::ENOMEM)` if the P4 frame allocation fails.
     pub fn create_task_page_table(&self) -> Result<usize, Errno> {
-        let pt = unsafe { mm::PageTable::new_top_level() };
+        let pt = unsafe { mm::PageTable::new_top_level() }.ok_or(Errno::ENOMEM)?;
 
-        // Share the base page table's kernel intermediate tables (kernel PML4
-        // slots only). This is safe because the kernel mapping structure is
-        // fixed after boot; lower slots are not shared (see `copy_pml4_entries_from`).
+        // Share the fixed kernel hierarchy; CPU startup only unmaps guard leaves.
+        // Lower slots stay private (see `copy_pml4_entries_from`).
         pt.copy_pml4_entries_from(&self.base_page_table);
 
-        let pt = alloc::boxed::Box::new(pt);
+        let pt = Arc::new(pt);
         let task_pt_id: usize = pt.get_physical_frame().start_address().as_u64().trunc();
 
-        let mut task_pts = self.task_page_tables.lock();
+        let mut task_pts = self.task_page_tables.write();
         task_pts.insert(task_pt_id, pt);
 
         Ok(task_pt_id)
     }
 
-    /// Deletes a task page table by its ID.
-    ///
-    /// This function:
-    /// 1. Clean up page table structure frames (P1-P3)
-    /// 2. Drop the page table (deallocating the top-level P4 frame)
-    ///
-    /// # Arguments
-    ///
-    /// * `task_pt_id` - The ID of the task page table to delete
+    /// Unregisters a task table; retained handles keep it alive.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that:
-    /// - All user data frames have been released before calling this function
-    /// - No references or pointers to memory mapped by this page table are held after deletion
+    /// The caller must ensure final destruction is safe: user leaf frames are
+    /// exclusively owned and no access outlives all remaining handles.
     ///
-    /// # Returns
-    ///
-    /// - `Ok(())` if the page table was successfully deleted
-    /// - `Err(Errno::EINVAL)` if the page table ID is the base page table
-    /// - `Err(Errno::ENOENT)` if the page table ID does not exist
-    /// - `Err(Errno::EBUSY)` if the page table is currently active (switch away first)
-    pub unsafe fn delete_task_page_table(&self, task_pt_id: usize) -> Result<(), Errno> {
+    /// Returns `EINVAL` for the base ID and `ENOENT` if it is not registered.
+    pub unsafe fn unregister_task_page_table(&self, task_pt_id: usize) -> Result<(), Errno> {
         if task_pt_id == BASE_PAGE_TABLE_ID {
             return Err(Errno::EINVAL);
         }
 
-        let mut task_pts = self.task_page_tables.lock();
-
-        // Check CR3 under the same lock to avoid TOCTOU with the removal below.
-        let (cr3_frame, _) = x86_64::registers::control::Cr3::read();
-        let cr3_id: usize = cr3_frame.start_address().as_u64().trunc();
-        if cr3_id == task_pt_id {
-            return Err(Errno::EBUSY);
-        }
-
-        if let Some(pt) = task_pts.remove(&task_pt_id) {
-            drop(task_pts);
-
-            // Safety: We're about to delete this page table, so it's safe to
-            // free the task-owned intermediate page table frames (user,
-            // direct-map, and vmap slots). The kernel slots are shared with the
-            // base page table and are deliberately left untouched, so its
-            // P3/P2/P1 frames are not freed.
-            unsafe {
-                pt.cleanup_page_table_frames();
-            }
-            // The PageTable's Drop impl will deallocate the top-level (P4) frame
-            Ok(())
-        } else {
-            Err(Errno::ENOENT)
-        }
+        let pt = {
+            let mut task_pts = self.task_page_tables.write();
+            task_pts.remove(&task_pt_id).ok_or(Errno::ENOENT)?
+        };
+        drop(pt);
+        Ok(())
     }
 }
 
@@ -451,16 +468,6 @@ type UserConstPtr<T> =
 type UserMutPtr<T> =
     litebox::platform::common_providers::userspace_pointers::UserMutPtr<LvbsValidateAccess, T>;
 
-/// Type-level marker for the VTL0 physical-pointer provider.
-pub enum Vmap {}
-
-impl<const ALIGN: usize> GlobalVmapManager<ALIGN> for Vmap {
-    type Manager = crate::host::LvbsLinuxKernel;
-    fn manager() -> &'static Self::Manager {
-        crate::platform_low()
-    }
-}
-
 impl<Host: HostInterface> RawPointerProvider for LinuxKernel<Host> {
     type RawConstPointer<T: FromBytes> = UserConstPtr<T>;
     type RawMutPointer<T: FromBytes + IntoBytes> = UserMutPtr<T>;
@@ -474,8 +481,8 @@ impl<Host: HostInterface> ArchSpecificProvider for LinuxKernel<Host> {
     ) -> Result<(), ArchSpecificError> {
         match reg {
             ArchSpecificRegister::FsBase => {
-                if litebox_common_linux::arch::is_valid_user_fs_base(val) {
-                    unsafe { litebox_common_linux::wrfsbase(val) };
+                if litebox::arch::x86_64::is_valid_user_fs_base(val) {
+                    unsafe { litebox::arch::x86_64::wrfsbase(val) };
                     Ok(())
                 } else {
                     Err(ArchSpecificError::RegisterUnpermittedValue)
@@ -494,7 +501,7 @@ impl<Host: HostInterface> ArchSpecificProvider for LinuxKernel<Host> {
         reg: &ArchSpecificRegister,
     ) -> Result<usize, ArchSpecificError> {
         match reg {
-            ArchSpecificRegister::FsBase => Ok(unsafe { litebox_common_linux::rdfsbase() }),
+            ArchSpecificRegister::FsBase => Ok(unsafe { litebox::arch::x86_64::rdfsbase() }),
             ArchSpecificRegister::GsBase => {
                 // See https://github.com/microsoft/litebox/pull/806#discussion_r3210873538
                 unimplemented!()
@@ -510,9 +517,10 @@ impl<Host: HostInterface> LinuxKernel<Host> {
     ///
     /// A *new* top-level (PML4) page table is allocated from the heap, populated
     /// with a high-canonical mapping (`VA = PA + KERNEL_OFFSET`) covering the
-    /// entire kernel physical range, and loaded via CR3. Pages inside the kernel
+    /// kernel physical range except the vault reservation, and loaded via CR3. Pages inside the kernel
     /// text section (`text_phys_start..text_phys_end`) and the Hyper-V hypercall
     /// code page are mapped executable; every other page is marked `NO_EXECUTE`.
+    /// `.rodata` is mapped read-only and `CR0.WP` is enabled.
     ///
     /// # Prerequisites
     ///
@@ -535,16 +543,20 @@ impl<Host: HostInterface> LinuxKernel<Host> {
     ///
     /// 4. **Early page table active**: CR3 must reference an early page
     ///    table that identity-maps (or otherwise maps) at least the kernel
-    ///    code and stack at high-canonical addresses. This function
-    ///    replaces it with the new base page table; it must only be
-    ///    called once.
+    ///    code and stack at high-canonical addresses, and maps the vault
+    ///    reservation writable for zeroing. This function replaces it and
+    ///    must only be called once.
+    ///
+    /// 5. **Boot reservation**: `phys_start` must match relocated `_memory_base`.
+    ///    The vault frames must be unused and excluded from allocator ranges.
     ///
     /// # Post-conditions
     ///
     /// After this function returns:
     ///
-    /// - CR3 points to the new base page table covering the **full** kernel
-    ///   physical range with DEP enforcement.
+    /// - CR3 points to the new base page table with DEP enforcement, excluding
+    ///   the reserved vault pages.
+    /// - `CR0.WP` is set on the calling CPU; APs inherit it via their VP context.
     /// - The previous trampoline page table frames (early page table pages and
     ///   any Phase 1 scratch pages) are no longer referenced and may be
     ///   reclaimed by the caller.
@@ -558,20 +570,44 @@ impl<Host: HostInterface> LinuxKernel<Host> {
     /// * `text_phys_start` / `text_phys_end`: Page-aligned physical address
     ///   range of the kernel `.text` section (converted to PA after
     ///   relocation).
+    /// * `rodata_phys_start` / `rodata_phys_end`: Same, for `.rodata`.
     ///
     /// # Panics
     ///
     /// Panics if the heap is not seeded, if any address argument is invalid
-    /// or misaligned, or if the text section falls outside the VTL1 range.
+    /// or misaligned, or if the text or rodata section falls outside the VTL1
+    /// range or they overlap.
     pub fn new(
         phys_start: x86_64::PhysAddr,
         phys_end: x86_64::PhysAddr,
         text_phys_start: x86_64::PhysAddr,
         text_phys_end: x86_64::PhysAddr,
+        rodata_phys_start: x86_64::PhysAddr,
+        rodata_phys_end: x86_64::PhysAddr,
     ) -> &'static Self {
         let physframe_start = PhysFrame::containing_address(phys_start);
         let physframe_end = PhysFrame::containing_address(phys_end.align_up(Size4KiB::SIZE));
         let vtl1_range = PhysFrame::range(physframe_start, physframe_end);
+
+        let text = text_phys_start..text_phys_end;
+        let rodata = rodata_phys_start..rodata_phys_end;
+        let vtl1_phys = physframe_start.start_address()..physframe_end.start_address();
+        for region in [&text, &rodata] {
+            assert!(region.start <= region.end, "reversed kernel image range");
+            assert!(
+                region.start.is_aligned(Size4KiB::SIZE) && region.end.is_aligned(Size4KiB::SIZE),
+                "kernel image range {region:?} must be page-aligned"
+            );
+            assert!(
+                region.is_empty()
+                    || (vtl1_phys.start <= region.start && region.end <= vtl1_phys.end),
+                "kernel image range {region:?} is outside VTL1 memory"
+            );
+        }
+        assert!(
+            rodata.is_empty() || text.end <= rodata.start || rodata.end <= text.start,
+            "kernel text and read-only data overlap"
+        );
 
         // Create the base page table with DEP enforcement.
         //
@@ -580,7 +616,7 @@ impl<Host: HostInterface> LinuxKernel<Host> {
         //   2. The Hyper-V hypercall code page (defined in the linker script;
         //      the hypervisor writes executable code into it at runtime)
         #[allow(unused_mut)]
-        let mut exec_ranges = alloc::vec![text_phys_start..text_phys_end];
+        let mut exec_ranges = alloc::vec![text];
         #[cfg(not(test))]
         {
             use crate::mshv::vtl1_mem_layout::get_hvcall_page_start_address;
@@ -591,16 +627,44 @@ impl<Host: HostInterface> LinuxKernel<Host> {
             exec_ranges.push(hvcall_phys..hvcall_phys + PAGE_SIZE as u64);
         }
 
-        let base_pt = unsafe { mm::PageTable::new_top_level() };
-        if base_pt
-            .map_phys_frame_range(
-                vtl1_range,
-                PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
-                Some(&exec_ranges),
-            )
-            .is_err()
+        let vault_frames = crate::mshv::vtl1_mem_layout::vault_frame_range(phys_start);
+        assert!(
+            vault_frames.end <= vtl1_range.end,
+            "vault reservation outside VTL1 memory"
+        );
+        #[cfg(not(test))]
         {
-            panic!("Failed to map VTL1 physical memory to base page table with DEP");
+            use crate::mm::MemoryProvider;
+            use crate::mshv::vtl1_mem_layout::{VTL1_VAULT_PAGES, get_memory_base_address};
+            type Kernel = crate::host::LvbsLinuxKernel;
+            assert_eq!(
+                Kernel::va_to_pa(VirtAddr::new(get_memory_base_address())),
+                phys_start,
+                "boot memory base differs from relocated _memory_base"
+            );
+            let alias = Kernel::pa_to_va(vault_frames.start.start_address());
+            // Safety: unused boot-reserved pages, writable in the early page table.
+            unsafe {
+                core::ptr::write_bytes(alias.as_mut_ptr::<u8>(), 0, VTL1_VAULT_PAGES * PAGE_SIZE);
+            }
+        }
+        let base_pt = unsafe { mm::PageTable::new_top_level() }
+            .expect("Failed to allocate the base page table frame");
+        for range in [
+            PhysFrame::range(vtl1_range.start, vault_frames.start),
+            PhysFrame::range(vault_frames.end, vtl1_range.end),
+        ] {
+            if base_pt
+                .map_phys_frame_range(
+                    range,
+                    PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+                    Some(&exec_ranges),
+                    Some(core::slice::from_ref(&rodata)),
+                )
+                .is_err()
+            {
+                panic!("Failed to map VTL1 physical memory to base page table with DEP");
+            }
         }
 
         // Enable the NX (No-eXecute) bit in IA32_EFER before loading the new
@@ -610,11 +674,13 @@ impl<Host: HostInterface> LinuxKernel<Host> {
         crate::arch::enable_dep();
 
         // Switch to the new base page table.
-        // Safety: the new page table maps the entire VTL1 memory range at
-        // high-canonical addresses, including the code and stack currently
+        // Safety: the new page table maps VTL1 memory except the unused vault
+        // reservation at high-canonical addresses, including the code and stack currently
         // in use. The Phase 1 trampoline page table (VTL0's PML4) is no
-        // longer needed.
+        // longer needed. Its PTEs are non-global, so CR3 drops both old aliases.
         base_pt.load();
+
+        crate::arch::enable_write_protect();
 
         // There is only one long-running platform ever expected, thus this leak is perfectly ok in
         // order to simplify usage of the platform.
@@ -695,27 +761,17 @@ impl<Host: HostInterface> LinuxKernel<Host> {
         self.page_table_manager.create_task_page_table()
     }
 
-    /// Deletes a task page table by its ID.
-    ///
-    /// This function:
-    /// 1. Cleans up page table structure frames (P1-P3)
-    /// 2. Drops the page table (deallocating the top-level P4 frame)
+    /// Unregisters a task table; retained handles keep it alive.
     ///
     /// # Safety
     ///
-    /// The caller must ensure that:
-    /// - All user data frames have been released before calling this function
-    /// - No references or pointers to memory mapped by this page table are held after deletion
-    ///
-    /// # Returns
-    ///
-    /// - `Ok(())` if successful
-    /// - `Err(Errno::EINVAL)` if the page table is the base page table
-    /// - `Err(Errno::ENOENT)` if the page table doesn't exist
-    /// - `Err(Errno::EBUSY)` if the page table is currently active
-    pub unsafe fn delete_task_page_table(&self, task_pt_id: usize) -> Result<(), Errno> {
-        // Safety: caller guarantees no dangling references
-        unsafe { self.page_table_manager.delete_task_page_table(task_pt_id) }
+    /// See [`PageTableManager::unregister_task_page_table`].
+    pub unsafe fn unregister_task_page_table(&self, task_pt_id: usize) -> Result<(), Errno> {
+        // Safety: the caller upholds the manager's destruction requirements.
+        unsafe {
+            self.page_table_manager
+                .unregister_task_page_table(task_pt_id)
+        }
     }
 
     /// Switch to the specified page table.
@@ -981,41 +1037,111 @@ pub trait HostInterface: 'static {
     fn switch(result: u64) -> !;
 }
 
+litebox::define_page_reservation!(LvbsReservation);
+
 impl<Host: HostInterface, const ALIGN: usize> PageManagementProvider<ALIGN> for LinuxKernel<Host> {
+    type Reservations = litebox::platform::common_providers::reservations::NoTrackedReservations<
+        ALIGN,
+        LvbsReservation<ALIGN>,
+    >;
+
     // User space occupies the low canonical half (0 .. 0x0000_7FFF_FFFF_FFFF).
     // Kernel memory lives in the high canonical half (at KERNEL_OFFSET).
     const TASK_ADDR_MIN: usize = USER_ADDR_MIN;
     const TASK_ADDR_MAX: usize = USER_ADDR_MAX;
+    const HINT_PLACEMENT_BEHAVIOR: litebox::platform::page_mgmt::HintPlacementBehavior =
+        litebox::platform::page_mgmt::HintPlacementBehavior::Exact;
 
-    fn allocate_pages(
+    unsafe fn commit_pages<'reservation, Reservations>(
         &self,
+        _covering_reservations: impl FnOnce() -> Reservations,
+        range: core::ops::Range<usize>,
+        permissions: litebox::platform::page_mgmt::MemoryRegionPermissions,
+        populate_pages_immediately: bool,
+    ) -> Result<UserMutPtr<u8>, litebox::platform::page_mgmt::AllocationError>
+    where
+        Reservations: Iterator<Item = &'reservation LvbsReservation<ALIGN>>,
+        LvbsReservation<ALIGN>: 'reservation,
+    {
+        let range = PageRange::new(range.start, range.end)
+            .ok_or(litebox::platform::page_mgmt::AllocationError::Unaligned)?;
+        let flags =
+            litebox_common_linux::vmem::VmFlags::from_bits(permissions.bits().into()).unwrap();
+        let current_pt = self.page_table_manager.current_page_table();
+        unsafe { current_pt.mprotect_pages(range, flags) }
+            .expect("failed to protect committed pages");
+        current_pt.map_pages(range, flags, populate_pages_immediately)
+    }
+
+    unsafe fn reserve_and_commit_pages<Reservations>(
+        &self,
+        replaced_reservations: impl FnOnce() -> Reservations,
         suggested_range: core::ops::Range<usize>,
         initial_permissions: litebox::platform::page_mgmt::MemoryRegionPermissions,
         can_grow_down: bool,
         populate_pages_immediately: bool,
         fixed_address_behavior: FixedAddressBehavior,
-    ) -> Result<Self::RawMutPointer<u8>, litebox::platform::page_mgmt::AllocationError> {
+    ) -> Result<
+        litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>,
+        litebox::platform::page_mgmt::AllocationError,
+    >
+    where
+        Reservations: Iterator<Item = litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>>,
+    {
+        debug_assert!(
+            suggested_range.end <= <Self as PageManagementProvider<ALIGN>>::TASK_ADDR_MAX
+        );
+        if !suggested_range
+            .start
+            .is_multiple_of(<Self as PageManagementProvider<ALIGN>>::RESERVATION_ALIGNMENT)
+            || !suggested_range.end.is_multiple_of(ALIGN)
+            || suggested_range.is_empty()
+        {
+            return Err(litebox::platform::page_mgmt::AllocationError::Unaligned);
+        }
+        if suggested_range.start == 0
+            && matches!(fixed_address_behavior, FixedAddressBehavior::Hint(_))
+        {
+            return Err(litebox::platform::page_mgmt::AllocationError::UnsupportedByPlatform);
+        }
         let range = PageRange::new(suggested_range.start, suggested_range.end)
             .ok_or(litebox::platform::page_mgmt::AllocationError::Unaligned)?;
         let current_pt = self.page_table_manager.current_page_table();
         match fixed_address_behavior {
-            FixedAddressBehavior::Hint | FixedAddressBehavior::NoReplace => {}
+            FixedAddressBehavior::Hint(_) | FixedAddressBehavior::NoReplace => {}
             FixedAddressBehavior::Replace => {
                 // Clear the existing mappings first.
-                unsafe { current_pt.unmap_pages(range, true, true, false).unwrap() };
+                unsafe { current_pt.unmap_pages(range, true, true, false) }
+                    .map_err(|_| litebox::platform::page_mgmt::AllocationError::Unaligned)?;
+                replaced_reservations().for_each(drop);
             }
         }
         let flags = u32::from(initial_permissions.bits())
             | if can_grow_down {
-                litebox::mm::linux::VmFlags::VM_GROWSDOWN.bits()
+                litebox_common_linux::vmem::VmFlags::VM_GROWSDOWN.bits()
             } else {
                 0
             };
-        let flags = litebox::mm::linux::VmFlags::from_bits(flags).unwrap();
-        Ok(current_pt.map_pages(range, flags, populate_pages_immediately))
+        let flags = litebox_common_linux::vmem::VmFlags::from_bits(flags).unwrap();
+        current_pt.map_pages(range, flags, populate_pages_immediately)?;
+        // SAFETY: The page table now exclusively owns this exact aligned extent.
+        Ok(unsafe { LvbsReservation::new(suggested_range) })
     }
 
-    unsafe fn deallocate_pages(
+    unsafe fn decommit_pages<'reservation, Reservations>(
+        &self,
+        _covering_reservations: impl FnOnce() -> Reservations,
+        range: core::ops::Range<usize>,
+    ) -> Result<(), litebox::platform::page_mgmt::DeallocationError>
+    where
+        Reservations: Iterator<Item = &'reservation LvbsReservation<ALIGN>>,
+        LvbsReservation<ALIGN>: 'reservation,
+    {
+        // SAFETY: Releasing LVBS pages only frees backing; the caller retains the reservation.
+        unsafe { <Self as PageManagementProvider<ALIGN>>::release_pages(self, range) }
+    }
+
+    unsafe fn release_pages(
         &self,
         range: core::ops::Range<usize>,
     ) -> Result<(), litebox::platform::page_mgmt::DeallocationError> {
@@ -1028,54 +1154,63 @@ impl<Host: HostInterface, const ALIGN: usize> PageManagementProvider<ALIGN> for 
         }
     }
 
-    unsafe fn remap_pages(
+    unsafe fn try_remap_pages<Reservations>(
         &self,
+        source_reservations: impl FnOnce() -> Reservations,
         old_range: core::ops::Range<usize>,
         new_range: core::ops::Range<usize>,
         _permissions: litebox::platform::page_mgmt::MemoryRegionPermissions,
-    ) -> Result<UserMutPtr<u8>, litebox::platform::page_mgmt::RemapError> {
+    ) -> Result<LvbsReservation<ALIGN>, litebox::platform::page_mgmt::RemapError>
+    where
+        Reservations: Iterator<Item = LvbsReservation<ALIGN>>,
+    {
         let old_range = PageRange::new(old_range.start, old_range.end)
             .ok_or(litebox::platform::page_mgmt::RemapError::Unaligned)?;
         let new_range = PageRange::new(new_range.start, new_range.end)
             .ok_or(litebox::platform::page_mgmt::RemapError::Unaligned)?;
-        if old_range.start.max(new_range.start) < old_range.end.min(new_range.end) {
+        if old_range.start().max(new_range.start()) < old_range.end().min(new_range.end()) {
             return Err(litebox::platform::page_mgmt::RemapError::Overlapping);
         }
         unsafe {
             self.page_table_manager
                 .current_page_table()
                 .remap_pages(old_range, new_range)
-        }
+        }?;
+        source_reservations().for_each(drop);
+        // SAFETY: Remapping transferred ownership to this exact destination extent.
+        Ok(unsafe { LvbsReservation::new(new_range.into()) })
     }
 
-    unsafe fn update_permissions(
+    unsafe fn protect_pages<'reservation, Reservations>(
         &self,
+        _covering_reservations: impl FnOnce() -> Reservations,
         range: core::ops::Range<usize>,
         new_permissions: litebox::platform::page_mgmt::MemoryRegionPermissions,
-    ) -> Result<(), litebox::platform::page_mgmt::PermissionUpdateError> {
+    ) -> Result<(), litebox::platform::page_mgmt::PermissionUpdateError>
+    where
+        Reservations:
+            Iterator<Item = &'reservation litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>>,
+        litebox::platform::page_mgmt::ReservationOf<Self, ALIGN>: 'reservation,
+    {
         let range = PageRange::new(range.start, range.end)
             .ok_or(litebox::platform::page_mgmt::PermissionUpdateError::Unaligned)?;
         let new_flags =
-            litebox::mm::linux::VmFlags::from_bits(new_permissions.bits().into()).unwrap();
+            litebox_common_linux::vmem::VmFlags::from_bits(new_permissions.bits().into()).unwrap();
         unsafe {
             self.page_table_manager
                 .current_page_table()
                 .mprotect_pages(range, new_flags)
         }
     }
-
-    fn reserved_pages(&self) -> impl Iterator<Item = &core::ops::Range<usize>> {
-        core::iter::empty()
-    }
 }
 
-impl<Host: HostInterface> litebox::mm::linux::VmemPageFaultHandler for LinuxKernel<Host> {
+impl<Host: HostInterface> litebox_common_linux::vmem::VmemPageFaultHandler for LinuxKernel<Host> {
     unsafe fn handle_page_fault(
         &self,
         fault_addr: usize,
-        flags: litebox::mm::linux::VmFlags,
+        flags: litebox_common_linux::vmem::VmFlags,
         error_code: u64,
-    ) -> Result<(), litebox::mm::linux::PageFaultError> {
+    ) -> Result<(), litebox_common_linux::vmem::PageFaultError> {
         unsafe {
             self.page_table_manager
                 .current_page_table()
@@ -1083,7 +1218,7 @@ impl<Host: HostInterface> litebox::mm::linux::VmemPageFaultHandler for LinuxKern
         }
     }
 
-    fn access_error(error_code: u64, flags: litebox::mm::linux::VmFlags) -> bool {
+    fn access_error(error_code: u64, flags: litebox_common_linux::vmem::VmFlags) -> bool {
         mm::PageTable::<PAGE_SIZE>::access_error(error_code, flags)
     }
 }
@@ -1118,7 +1253,7 @@ impl<Host: HostInterface> litebox::platform::SystemInfoProvider for LinuxKernel<
     }
 }
 
-unsafe impl<Host: HostInterface, const ALIGN: usize> VmapManager<ALIGN> for LinuxKernel<Host> {
+unsafe impl<const ALIGN: usize> VmapManager<ALIGN> for crate::host::LvbsLinuxKernel {
     type MapInfo = LvbsPhysPageMapInfo;
 
     unsafe fn vmap(
@@ -1310,7 +1445,7 @@ unsafe impl<Host: HostInterface, const ALIGN: usize> VmapManager<ALIGN> for Linu
                 PhysFrame::<Size4KiB>::containing_address(x86_64::PhysAddr::new(range.start)),
                 PhysFrame::<Size4KiB>::containing_address(x86_64::PhysAddr::new(range.end)),
             );
-            crate::mshv::vsm::protect_physical_memory_range(frame_range, page_prot)
+            crate::mshv::vsm::protect_physical_memory_range(self, frame_range, page_prot)
                 .map_err(|_| PhysPointerError::UnsupportedPermissions(perms.bits()))?;
         }
 
@@ -1366,9 +1501,12 @@ where
     run_thread_inner(shim, ctx, true);
 }
 
+/// Only accessed via `&`: a kernel-mode #PF can re-enter `exception_handler`
+/// with this same pointer while a shim call is in progress. `ctx` is raw so
+/// only non-nesting user-mode entries create a `&mut PtRegs`.
 struct ThreadContext<'a> {
     shim: &'a dyn litebox::shim::EnterShim<ExecutionContext = litebox_common_linux::PtRegs>,
-    ctx: &'a mut litebox_common_linux::PtRegs,
+    ctx: *mut litebox_common_linux::PtRegs,
 }
 
 fn run_thread_inner(
@@ -1377,7 +1515,7 @@ fn run_thread_inner(
     reenter: bool,
 ) {
     let ctx_ptr = core::ptr::from_mut(ctx);
-    let mut thread_ctx = ThreadContext { shim, ctx };
+    let thread_ctx = ThreadContext { shim, ctx: ctx_ptr };
     // `thread_ctx` will be passed to `syscall_handler` later.
     // `ctx_ptr` is to let `run_thread_arch` easily access `ctx` (i.e., not to deal with
     // member variable offset calculation in assembly code).
@@ -1388,7 +1526,7 @@ fn run_thread_inner(
     // SAFETY: `thread_ctx` and `ctx_ptr` alias the same valid `PtRegs`/shim for
     // the duration of the call, and `run_thread_arch` returns exactly once.
     unsafe {
-        run_thread_arch(&mut thread_ctx, ctx_ptr, u8::from(reenter));
+        run_thread_arch(&thread_ctx, ctx_ptr, u8::from(reenter));
     }
 }
 
@@ -1434,14 +1572,17 @@ macro_rules! RESTORE_CALLEE_SAVED_REGISTERS_ASM {
 // VTL1 XSAVE/XRSTOR macros (with XSAVEOPT optimization for kernel-user switches)
 // ============================================================================
 // XSAVE/XRSTOR state tracking (xsaved flag values):
-//   0: never saved - use XSAVE, then set to 1
-//   1: saved but not yet restored - use XSAVE (XSAVEOPT not safe yet)
-//   2: restored at least once - XSAVEOPT is now safe
+//   0: never saved - XSAVE sets to 1; XRSTOR loads init state and leaves at 0
+//   1: saved but not restored - use XSAVE; XRSTOR restores saved state and sets to 2
+//   2: restored saved state - use XSAVEOPT; XRSTOR restores saved state
 //
 // XSAVEOPT requires that XRSTOR has established tracking for this buffer.
 // Only after an XRSTOR can we safely use XSAVEOPT for subsequent saves.
 // VTL1 xsaved flags are reset at each VTL1 entry since returning to VTL0 invalidates
 // the CPU's tracking (VTL0 does XRSTOR from VTL0's buffer, not VTL1's).
+// XRSTOR uses the area's XSTATE_BV to initialize or restore each requested component.
+// Resetting the user area at VTL1 entry makes it represent architectural init state.
+// The kernel area is always saved before it is restored.
 
 /// Assembly macro to save VTL1 extended states (XSAVE/XSAVEOPT).
 /// Uses xsaveopt only after XRSTOR has established tracking (xsaved == 2).
@@ -1480,21 +1621,28 @@ macro_rules! XSAVE_VTL1_ASM {
     };
 }
 
-/// Assembly macro to restore VTL1 extended states (XRSTOR).
-/// Skips restore if state was never saved (xsaved == 0).
-/// Sets xsaved to 2 after restore to enable XSAVEOPT optimization.
+/// Restore VTL1 extended state from its XSAVE area (XRSTOR).
+/// The area's XSTATE_BV determines whether each requested component is initialized
+/// or restored. A reset area represents architectural init state.
+/// When xsaved == 0, request all enabled components to clear stale state; otherwise,
+/// request only the components saved by VTL1 and set xsaved to 2 to enable XSAVEOPT.
 /// Clobbers: rax, rcx, rdx
 #[cfg(target_arch = "x86_64")]
 macro_rules! XRSTOR_VTL1_ASM {
     ($xsave_area_off:tt, $mask_lo_off:tt, $mask_hi_off:tt, $xsaved_off:tt) => {
         concat!(
-            "cmp byte ptr gs:[",
-            stringify!($xsaved_off),
-            "], 0\n",
-            "je 4f\n",
             "mov rcx, gs:[",
             stringify!($xsave_area_off),
             "]\n",
+            "cmp byte ptr gs:[",
+            stringify!($xsaved_off),
+            "], 0\n",
+            "jne 8f\n",
+            "mov eax, -1\n",
+            "mov edx, -1\n",
+            "xrstor [rcx]\n",
+            "jmp 9f\n",
+            "8:\n",
             "mov eax, gs:[",
             stringify!($mask_lo_off),
             "]\n",
@@ -1506,9 +1654,38 @@ macro_rules! XRSTOR_VTL1_ASM {
             "mov byte ptr gs:[",
             stringify!($xsaved_off),
             "], 2\n",
-            "4:\n",
+            "9:\n",
         )
     };
+}
+
+/// Clear CPU buffers (Intel MDS/TAA/RFDS, AMD TSA) if enabled for this core
+/// (see `arch::spec_ctrl`). Only the memory operand form of `VERW` clears them.
+/// Must come after the last secret memory access. Clobbers: RFLAGS
+#[cfg(target_arch = "x86_64")]
+macro_rules! CLEAR_CPU_BUFFERS_ASM {
+    ($verw_sel_off:tt) => {
+        concat!(
+            "cmp word ptr gs:[",
+            stringify!($verw_sel_off),
+            "], 0\n",
+            "je 7f\n",
+            "verw word ptr gs:[",
+            stringify!($verw_sel_off),
+            "]\n",
+            "7:\n",
+        )
+    };
+}
+
+// Declared after the asm macros above so that it can use them.
+pub(crate) mod vault;
+
+/// Call first in the panic handler. If this core panicked in state that must not
+/// be revealed (the vault), scrubs it, prints only `location`, and returns to
+/// VTL0. Otherwise, returns.
+pub fn on_panic(location: Option<&core::panic::Location<'_>>) {
+    vault::abort_on_panic(location);
 }
 
 /// Save user context right after `syscall`-driven mode transition to the memory area
@@ -1651,7 +1828,7 @@ macro_rules! RESTORE_CPU_CONTEXT_ASM {
 #[cfg(target_arch = "x86_64")]
 #[unsafe(naked)]
 unsafe extern "C" fn run_thread_arch(
-    thread_ctx: &mut ThreadContext,
+    thread_ctx: &ThreadContext,
     ctx: *mut litebox_common_linux::PtRegs,
     reenter: u8,
 ) {
@@ -1700,11 +1877,11 @@ unsafe extern "C" fn run_thread_arch(
         // - All GPRs contain user-mode values
         // - Interrupts are disabled (IDT gate clears IF)
         // - GS = user (swapgs has NOT happened yet)
+        // - DF and AC are cleared by the ISR stub (interrupts.S)
         ".globl exception_callback",
         "exception_callback:",
-        "cld",
-        "clac",
         "swapgs",
+        "lfence", // SWAPGS speculation (CVE-2019-1125)
         "mov gs:[{scratch_off}], rax", // Save `rax` to per-CPU scratch
         "mov al, [rsp]",
         "mov gs:[{exception_trapno_off}], al", // vector number from ISR stack
@@ -1808,11 +1985,15 @@ unsafe extern "C" fn run_thread_arch(
     );
 }
 
-unsafe extern "C" fn init_handler(thread_ctx: &mut ThreadContext) {
-    match thread_ctx.call_shim(|shim, ctx| shim.init(ctx)) {
+unsafe extern "C" fn init_handler(thread_ctx: &ThreadContext) {
+    // SAFETY: `ctx` points to the `PtRegs` borrowed by `run_thread_inner`, which
+    // is blocked in `run_thread_arch` and does not touch it, so the pointer is
+    // valid and this is the only reference.
+    let ctx = unsafe { &mut *thread_ctx.ctx };
+    match thread_ctx.shim.init(ctx) {
         ContinueOperation::Resume => {
-            if thread_ctx.ctx.sanitize_for_user_return() {
-                unsafe { switch_to_user(thread_ctx.ctx) }
+            if ctx.sanitize_for_user_return() {
+                unsafe { switch_to_user(ctx) }
             }
             litebox_util_log::warn!("terminating thread with invalid user return context");
         }
@@ -1820,11 +2001,15 @@ unsafe extern "C" fn init_handler(thread_ctx: &mut ThreadContext) {
     }
 }
 
-unsafe extern "C" fn reenter_handler(thread_ctx: &mut ThreadContext) {
-    match thread_ctx.call_shim(|shim, ctx| shim.reenter(ctx)) {
+unsafe extern "C" fn reenter_handler(thread_ctx: &ThreadContext) {
+    // SAFETY: `ctx` points to the `PtRegs` borrowed by `run_thread_inner`, which
+    // is blocked in `run_thread_arch` and does not touch it, so the pointer is
+    // valid and this is the only reference.
+    let ctx = unsafe { &mut *thread_ctx.ctx };
+    match thread_ctx.shim.reenter(ctx) {
         ContinueOperation::Resume => {
-            if thread_ctx.ctx.sanitize_for_user_return() {
-                unsafe { switch_to_user(thread_ctx.ctx) }
+            if ctx.sanitize_for_user_return() {
+                unsafe { switch_to_user(ctx) }
             }
             litebox_util_log::warn!("terminating thread with invalid user return context");
         }
@@ -1832,15 +2017,19 @@ unsafe extern "C" fn reenter_handler(thread_ctx: &mut ThreadContext) {
     }
 }
 
-unsafe extern "C" fn syscall_handler(thread_ctx: &mut ThreadContext) {
-    if !thread_ctx.ctx.has_user_return_addresses() {
+unsafe extern "C" fn syscall_handler(thread_ctx: &ThreadContext) {
+    // SAFETY: `ctx` points to the `PtRegs` borrowed by `run_thread_inner`, which
+    // is still blocked in `run_thread_arch`, so the pointer is valid. We entered
+    // from user mode, so no shim call is in progress and no other reference exists.
+    let ctx = unsafe { &mut *thread_ctx.ctx };
+    if !ctx.has_user_return_addresses() {
         return;
     }
 
-    match thread_ctx.call_shim(|shim, ctx| shim.syscall(ctx)) {
+    match thread_ctx.shim.syscall(ctx) {
         ContinueOperation::Resume => {
-            if thread_ctx.ctx.sanitize_for_user_return() {
-                unsafe { switch_to_user(thread_ctx.ctx) }
+            if ctx.sanitize_for_user_return() {
+                unsafe { switch_to_user(ctx) }
             }
             litebox_util_log::warn!("terminating thread with invalid user return context");
         }
@@ -1870,7 +2059,7 @@ unsafe extern "C" fn kernel_exception_handler_no_ctx(
     })
 }
 
-/// Handles exceptions and routes to the shim's exception handler via `call_shim`.
+/// Handles exceptions and routes to the shim's exception handler.
 ///
 /// `cr2` is passed by both kernel- and user-mode assembly callbacks.
 /// For kernel-mode exceptions, `error_code` and `faulting_rip`
@@ -1883,12 +2072,23 @@ unsafe extern "C" fn kernel_exception_handler_no_ctx(
 /// a fixup address when kernel-mode user-space demand paging fails and
 /// an exception table entry exists. Panics if no fixup is found.
 unsafe extern "C" fn exception_handler(
-    thread_ctx: &mut ThreadContext,
+    thread_ctx: &ThreadContext,
     kernel_mode: bool,
     cr2: usize,
     error_code: usize,
     faulting_rip: usize,
 ) -> usize {
+    let mut scratch = litebox_common_linux::PtRegs::default();
+    // A kernel-mode #PF may interrupt a shim call that is using the user context,
+    // so give the shim a scratch context instead.
+    let ctx = if kernel_mode {
+        &mut scratch
+    } else {
+        // SAFETY: `ctx` points to the `PtRegs` borrowed by `run_thread_inner`, which
+        // is still blocked in `run_thread_arch`, so the pointer is valid. We entered
+        // from user mode, so no shim call is in progress and no other reference exists.
+        unsafe { &mut *thread_ctx.ctx }
+    };
     let info = if kernel_mode {
         use litebox::utils::TruncateExt as _;
         litebox::shim::ExceptionInfo {
@@ -1902,26 +2102,26 @@ unsafe extern "C" fn exception_handler(
         use litebox::utils::TruncateExt as _;
         litebox::shim::ExceptionInfo {
             exception: with_per_cpu_variables(|pcv| pcv.asm.get_exception()),
-            error_code: thread_ctx.ctx.orig_rax.trunc(),
+            error_code: ctx.orig_rax.trunc(),
             cr2,
             kernel_mode: false,
         }
     };
-    // A user-mode STIMER_VECTOR fire is the preemption timeout: EOI it and fall
+    // A user-mode STIMER_VECTOR fire is the preemption timeout: acknowledge it and fall
     // through to the shim, which kills the TA with TEE_ERROR_TARGET_DEAD.
     if !kernel_mode && info.exception.0 == crate::arch::timer::STIMER_VECTOR {
         crate::arch::timer::eoi();
         crate::arch::timer::mark_user_timeout_kill();
     }
-    match thread_ctx.call_shim(|shim, ctx| shim.exception(ctx, &info)) {
+    match thread_ctx.shim.exception(ctx, &info) {
         ContinueOperation::Resume => {
             if kernel_mode {
                 // Kernel-mode exception handled (e.g., demand paging succeeded).
                 0
             } else {
                 // User-mode exception handled; resume user execution.
-                if thread_ctx.ctx.sanitize_for_user_return() {
-                    unsafe { switch_to_user(thread_ctx.ctx) }
+                if ctx.sanitize_for_user_return() {
+                    unsafe { switch_to_user(ctx) }
                 } else {
                     litebox_util_log::warn!("terminating thread with invalid user return context");
                     0
@@ -1950,20 +2150,6 @@ unsafe extern "C" fn exception_handler(
     }
 }
 
-/// Calls `f` to invoke a shim entrypoint, returning the shim's
-/// [`ContinueOperation`] for the caller to interpret.
-impl ThreadContext<'_> {
-    fn call_shim(
-        &mut self,
-        f: impl FnOnce(
-            &dyn litebox::shim::EnterShim<ExecutionContext = litebox_common_linux::PtRegs>,
-            &mut litebox_common_linux::PtRegs,
-        ) -> ContinueOperation,
-    ) -> ContinueOperation {
-        f(self.shim, self.ctx)
-    }
-}
-
 // Switches to the provided user context with the user mode.
 ///
 /// # Safety
@@ -1986,6 +2172,8 @@ unsafe extern "C" fn switch_to_user(_ctx: &litebox_common_linux::PtRegs) -> ! {
         // Restore user context from ctx.
         "mov rsp, rdi",
         RESTORE_CPU_CONTEXT_ASM!(),
+        // So the TA cannot sample kernel data; iretq reloads RFLAGS.
+        CLEAR_CPU_BUFFERS_ASM!({verw_sel_off}),
         // clear the GS base register (as the `KernelGsBase` MSR contains 0)
         // while writing the current GS base value to `KernelGsBase`.
         "swapgs",
@@ -1995,31 +2183,6 @@ unsafe extern "C" fn switch_to_user(_ctx: &litebox_common_linux::PtRegs) -> ! {
         vtl1_xsave_mask_lo_off = const { PerCpuVariablesAsm::vtl1_xsave_mask_lo_offset() },
         vtl1_xsave_mask_hi_off = const { PerCpuVariablesAsm::vtl1_xsave_mask_hi_offset() },
         vtl1_user_xsaved_off = const { PerCpuVariablesAsm::vtl1_user_xsaved_offset() },
+        verw_sel_off = const { PerCpuVariablesAsm::verw_sel_offset() },
     );
-}
-
-// NOTE: The below code is a naive workaround to let LVBS code to access the platform.
-// Rather than doing this, we should implement LVBS interface/provider for the platform.
-
-pub type Platform = crate::host::LvbsLinuxKernel;
-
-static PLATFORM_LOW: once_cell::race::OnceRef<'static, Platform> = once_cell::race::OnceRef::new();
-
-/// # Panics
-///
-/// Panics if invoked more than once
-pub fn set_platform_low(platform: &'static Platform) {
-    match PLATFORM_LOW.set(platform) {
-        Ok(()) => {}
-        Err(()) => panic!("set_platform should only be called once per crate"),
-    }
-}
-
-/// # Panics
-///
-/// Panics if [`set_platform_low`] has not been invoked before this
-pub fn platform_low() -> &'static Platform {
-    PLATFORM_LOW
-        .get()
-        .expect("set_platform_low should have already been called before this point")
 }

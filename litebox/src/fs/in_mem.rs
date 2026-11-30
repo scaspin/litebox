@@ -27,10 +27,6 @@ pub struct InMem<Platform: sync::RawSyncPrimitivesProvider> {
     // TODO: Possibly support a single-threaded variant that doesn't have the cost of requiring a
     // sync-primitives platform, as well as cost of mutexes and such?
     root: DirNode<Platform>,
-    // TODO(jayb): This duplicates the resolver's `Context::user_info`, which is supposed to own
-    // this. This exists as a transition until we update callers to either manage the perm checks or
-    // pass down the UserInfo.
-    current_user: UserInfo,
     inode_allocator: InodeAllocator,
 }
 
@@ -48,10 +44,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
         }));
         Self {
             root,
-            current_user: UserInfo {
-                user: 1000,
-                group: 1000,
-            },
             inode_allocator,
         }
     }
@@ -61,13 +53,14 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
     /// Entries are inserted in order, bypassing all permission checks, which is what lets a caller
     /// set up root-owned directories and files without ever acting as root at runtime. Each
     /// entry's parent must already exist, either as the root or from an earlier entry;
-    /// re-specifying an existing path updates its mode and owner (and, for a file, its contents),
-    /// which is how the root directory's own permissions are set (via the path `/`).
+    /// re-specifying an existing path updates its mode and owner (and, for a file, its contents
+    /// or symlink target), which is how the root directory's own permissions are set (via `/`).
     ///
     /// # Panics
     ///
     /// Panics if an entry's parent does not exist or is not a directory, if an entry changes the
-    /// type of an existing path, or if the root is given as a file.
+    /// type of an existing path, if the root is given as a non-directory, or if a symlink target
+    /// is malformed.
     #[must_use]
     pub fn new_initialized<Path: AsRef<str>>(
         entries: impl IntoIterator<Item = (Path, InitialNode)>,
@@ -81,6 +74,18 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
 
     /// Insert a single [`InitialNode`], as described on [`Self::new_initialized`].
     fn insert_initial(&self, path: &str, node: InitialNode) {
+        if let InitialNode::Symlink { mode, target, .. } = &node {
+            assert!(
+                !target.is_empty() && !target.as_bytes().contains(&0),
+                "symlink targets must be nonempty and contain no NUL bytes"
+            );
+            if *mode != Mode::RWXU | Mode::RWXG | Mode::RWXO {
+                litebox_util_log::debug!(
+                    path:? = path, mode:? = mode;
+                    "symlink modes other than 0777 may not be fully supported"
+                );
+            }
+        }
         let mut components = path.split('/').filter(|component| {
             assert!(
                 !matches!(*component, "." | ".."),
@@ -91,7 +96,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
         let Some(mut name) = components.next() else {
             // The path is the root itself, which already exists, so only its permissions apply.
             let InitialNode::Directory { mode, owner } = node else {
-                panic!("the root directory cannot be initialized as a file")
+                panic!("the root directory must be initialized as a directory")
             };
             self.root.write().perms = Permissions {
                 mode,
@@ -125,11 +130,36 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
             }
             (Some(Node::File(existing)), InitialNode::File { mode, owner, data }) => {
                 let mut existing = existing.write();
+                assert_eq!(
+                    existing.file_type,
+                    FileType::RegularFile,
+                    "{path:?} already exists with a different type"
+                );
                 existing.perms = Permissions {
                     mode,
                     userinfo: owner,
                 };
                 existing.data = data;
+            }
+            (
+                Some(Node::File(existing)),
+                InitialNode::Symlink {
+                    mode,
+                    owner,
+                    target,
+                },
+            ) => {
+                let mut existing = existing.write();
+                assert_eq!(
+                    existing.file_type,
+                    FileType::SymbolicLink,
+                    "{path:?} already exists with a different type"
+                );
+                existing.perms = Permissions {
+                    mode,
+                    userinfo: owner,
+                };
+                existing.data = target.into_bytes().into();
             }
             (Some(_), _) => panic!("{path:?} already exists with a different type"),
             (None, InitialNode::Directory { mode, owner }) => {
@@ -149,7 +179,27 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
                         mode,
                         userinfo: owner,
                     },
+                    file_type: FileType::RegularFile,
                     data,
+                    node_info: self.inode_allocator.next(),
+                }));
+                dir.children.insert(name.into(), Node::File(child));
+            }
+            (
+                None,
+                InitialNode::Symlink {
+                    mode,
+                    owner,
+                    target,
+                },
+            ) => {
+                let child = Arc::new(sync::RwLock::new(FileData {
+                    perms: Permissions {
+                        mode,
+                        userinfo: owner,
+                    },
+                    file_type: FileType::SymbolicLink,
+                    data: target.into_bytes().into(),
                     node_info: self.inode_allocator.next(),
                 }));
                 dir.children.insert(name.into(), Node::File(child));
@@ -169,13 +219,18 @@ impl<Platform: sync::RawSyncPrimitivesProvider> InMem<Platform> {
     ///
     /// # Panics
     ///
-    /// Panics if used on a file that already contains data.
+    /// Panics if used on a symlink or a file that already contains data.
     pub fn initialize_primarily_read_heavy_file(
         &self,
         h: &super::backend::FileHandle,
         data: alloc::borrow::Cow<'static, [u8]>,
     ) {
         let mut file = h.get_typed::<Self>().file.write();
+        assert_eq!(
+            file.file_type,
+            FileType::RegularFile,
+            "must only be used on regular files during initialization"
+        );
         assert!(
             file.data.is_empty(),
             "must only be used on empty files during initialization"
@@ -204,6 +259,15 @@ pub enum InitialNode {
         /// Borrowed data is kept borrowed until the first write to the file, which makes this the
         /// cheap way to set up large read-heavy files (such as executables).
         data: alloc::borrow::Cow<'static, [u8]>,
+    },
+    /// A symbolic link.
+    Symlink {
+        /// Permission bits for the link.
+        mode: Mode,
+        /// Owning user and group.
+        owner: UserInfo,
+        /// The link's target; it need not exist or be normalized.
+        target: String,
     },
 }
 
@@ -272,12 +336,17 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
                 .get(*component)
                 .ok_or(PathError::NoSuchFileOrDirectory)?
                 .clone();
-            let Node::Dir(child) = child else {
-                return Ok(super::backend::WalkOutcome {
-                    components: walked_components,
-                    last: super::backend::WalkingDirHandle::from_typed::<Self>(current),
-                    stop_reason: super::backend::WalkStopReason::StoppedAtNonDirectory,
-                });
+            let child = match child {
+                Node::Dir(child) => child,
+                Node::File(file) => {
+                    return Ok(super::backend::WalkOutcome {
+                        components: walked_components,
+                        last: super::backend::WalkingDirHandle::from_typed::<Self>(current),
+                        stop_reason: super::backend::WalkStopReason::StoppedAtNonDirectory {
+                            file_type: file.read().file_type,
+                        },
+                    });
+                }
             };
             let perms = child.read().perms.clone();
             walked_components.push(super::backend::WalkedComponent {
@@ -300,17 +369,31 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         })
     }
 
+    fn read_link_at(
+        &self,
+        dir: &super::backend::WalkingDirHandle<'_>,
+        name: &str,
+    ) -> Result<String, super::errors::WalkError> {
+        let dir = dir.as_typed::<Self>().dir.read();
+        let file = match dir.children.get(name) {
+            Some(Node::File(file)) => file.read(),
+            Some(Node::Dir(_)) => return Err(PathError::InvalidPathname.into()),
+            None => return Err(PathError::NoSuchFileOrDirectory.into()),
+        };
+        if file.file_type != FileType::SymbolicLink {
+            return Err(PathError::InvalidPathname.into());
+        }
+        Ok(core::str::from_utf8(&file.data)
+            .expect("symlink targets are initialized from strings")
+            .into())
+    }
+
     fn owned_dir_at(
         &self,
         dir: super::backend::WalkingDirHandle<'_>,
         flags: super::OFlags,
     ) -> Result<super::backend::DirHandle, OpenError> {
         assert_supported_oflags(flags);
-        if flags.intersects(super::OFlags::WRONLY | super::OFlags::RDWR) {
-            // TODO(jayb): POSIX requires `EISDIR` when write access is requested on a directory,
-            // but `OpenError` has no such variant yet.
-            unimplemented!()
-        }
         Ok(super::backend::DirHandle::from_typed::<Self>(
             InMemDirHandle {
                 flags,
@@ -387,7 +470,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
             .iter()
             .map(|(name, child)| {
                 let (file_type, node_info) = match child {
-                    Node::File(file) => (FileType::RegularFile, file.read().node_info.clone()),
+                    Node::File(file) => {
+                        let file = file.read();
+                        (file.file_type, file.node_info.clone())
+                    }
                     Node::Dir(dir) => (FileType::Directory, dir.read().node_info.clone()),
                 };
                 DirEntry {
@@ -461,7 +547,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
             super::backend::HandleRef::File(h) => {
                 let file = h.get_typed::<Self>().file.read();
                 Ok(FileStatus {
-                    file_type: FileType::RegularFile,
+                    file_type: file.file_type,
                     mode: file.perms.mode,
                     size: file.data.len(),
                     owner: file.perms.userinfo,
@@ -487,7 +573,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         &self,
         dir: super::backend::DirHandle,
         name: &str,
-        mode: Mode,
+        metadata: super::backend::CreationMetadata,
     ) -> Result<super::backend::FileHandle, OpenError> {
         // TODO(jayb): Nothing checks write permission on the parent directory before creating;
         // the resolver should do so before calling this.
@@ -498,9 +584,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         }
         let file = Arc::new(sync::RwLock::new(FileData {
             perms: Permissions {
-                mode,
-                userinfo: self.current_user,
+                mode: metadata.mode,
+                userinfo: metadata.owner,
             },
+            file_type: FileType::RegularFile,
             data: Vec::new().into(),
             node_info: self.inode_allocator.next(),
         }));
@@ -517,7 +604,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         &self,
         dir: super::backend::DirHandle,
         name: &str,
-        mode: Mode,
+        metadata: super::backend::CreationMetadata,
     ) -> Result<super::backend::DirHandle, MkdirError> {
         // TODO(jayb): Nothing checks write permission on the parent directory before creating;
         // the resolver should do so before calling this.
@@ -528,8 +615,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         }
         let child = Arc::new(sync::RwLock::new(DirData {
             perms: Permissions {
-                mode,
-                userinfo: self.current_user,
+                mode: metadata.mode,
+                userinfo: metadata.owner,
             },
             children: HashMap::default(),
             node_info: self.inode_allocator.next(),
@@ -580,21 +667,18 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
     }
 
     fn chmod(&self, h: super::backend::HandleRef<'_>, mode: Mode) -> Result<(), ChmodError> {
-        // TODO(jayb): This checks ownership against the backend's own `current_user`, rather than
-        // the resolver's context user.
         let mut perms = match h {
             super::backend::HandleRef::File(h) => {
-                sync::RwLockWriteGuard::map(h.get_typed::<Self>().file.write(), |f| &mut f.perms)
+                let file = h.get_typed::<Self>().file.write();
+                if file.file_type == FileType::SymbolicLink {
+                    return Err(ChmodError::IsSymlink);
+                }
+                sync::RwLockWriteGuard::map(file, |f| &mut f.perms)
             }
             super::backend::HandleRef::Dir(h) => {
                 sync::RwLockWriteGuard::map(h.get_typed::<Self>().dir.write(), |d| &mut d.perms)
             }
         };
-        if !(self.current_user.user == UserInfo::ROOT.user
-            || self.current_user.user == perms.userinfo.user)
-        {
-            return Err(ChmodError::NotTheOwner);
-        }
         perms.mode = mode;
         Ok(())
     }
@@ -605,21 +689,18 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
         user: Option<u16>,
         group: Option<u16>,
     ) -> Result<(), ChownError> {
-        // TODO(jayb): This checks ownership against the backend's own `current_user`, rather than
-        // the resolver's context user.
         let mut perms = match h {
             super::backend::HandleRef::File(h) => {
-                sync::RwLockWriteGuard::map(h.get_typed::<Self>().file.write(), |f| &mut f.perms)
+                let file = h.get_typed::<Self>().file.write();
+                if file.file_type == FileType::SymbolicLink {
+                    return Err(ChownError::IsSymlink);
+                }
+                sync::RwLockWriteGuard::map(file, |f| &mut f.perms)
             }
             super::backend::HandleRef::Dir(h) => {
                 sync::RwLockWriteGuard::map(h.get_typed::<Self>().dir.write(), |d| &mut d.perms)
             }
         };
-        if !(self.current_user.user == UserInfo::ROOT.user
-            || self.current_user.user == perms.userinfo.user)
-        {
-            return Err(ChownError::NotTheOwner);
-        }
         if let Some(new_user) = user {
             perms.userinfo.user = new_user;
         }
@@ -630,7 +711,11 @@ impl<Platform: sync::RawSyncPrimitivesProvider> super::backend::Backend for InMe
     }
 
     fn get_static_backing_data(&self, h: &super::backend::FileHandle) -> Option<&'static [u8]> {
-        match h.get_typed::<Self>().file.read().data {
+        let file = h.get_typed::<Self>().file.read();
+        if file.file_type == FileType::SymbolicLink {
+            return None;
+        }
+        match file.data {
             alloc::borrow::Cow::Borrowed(slice) => Some(slice),
             alloc::borrow::Cow::Owned(_) => None,
         }
@@ -685,6 +770,8 @@ struct DirData<Platform: sync::RawSyncPrimitivesProvider> {
 type FileNode<Platform> = Arc<sync::RwLock<Platform, FileData>>;
 struct FileData {
     perms: Permissions,
+    file_type: FileType,
+    /// The contents of a regular file, or the target of a symlink.
     data: alloc::borrow::Cow<'static, [u8]>,
     node_info: NodeInfo,
 }
@@ -693,33 +780,4 @@ struct FileData {
 struct Permissions {
     mode: Mode,
     userinfo: UserInfo,
-}
-
-/// Run `f` with the acting user set to root.
-///
-/// Non-test callers set up root-owned state via [`InMem::new_initialized`] instead; this exists so
-/// that the tests can exercise operations that depend on the acting user.
-#[cfg(test)]
-pub(super) fn with_root_privileges<Platform: sync::RawSyncPrimitivesProvider>(
-    fs: &mut super::resolver::Resolver<Platform, InMem<Platform>>,
-    f: impl FnOnce(&mut super::resolver::Resolver<Platform, InMem<Platform>>),
-) {
-    with_user(fs, UserInfo::ROOT.user, UserInfo::ROOT.group, f);
-}
-
-/// Run `f` with the acting user set to `user`/`group`. See [`with_root_privileges`].
-#[cfg(test)]
-pub(super) fn with_user<Platform: sync::RawSyncPrimitivesProvider>(
-    fs: &mut super::resolver::Resolver<Platform, InMem<Platform>>,
-    user: u16,
-    group: u16,
-    f: impl FnOnce(&mut super::resolver::Resolver<Platform, InMem<Platform>>),
-) {
-    let user = UserInfo { user, group };
-    let original_user = fs.swap_acting_user(user);
-    fs.backend_mut().current_user = user;
-    f(fs);
-    let user_again = fs.swap_acting_user(original_user);
-    fs.backend_mut().current_user = original_user;
-    assert!(user_again.user == user.user && user_again.group == user.group);
 }

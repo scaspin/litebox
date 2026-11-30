@@ -12,11 +12,10 @@ use litebox::{
     event::{Events, wait::WaitError},
     fd::{FdEnabledSubsystem, MetadataError, TypedFd},
     fs::{Mode, OFlags, SeekWhence},
-    mm::linux::PAGE_SIZE,
-    path,
     platform::StdioStream,
     utils::{ReinterpretSignedExt as _, ReinterpretUnsignedExt as _, TruncateExt as _},
 };
+use litebox_common_linux::PAGE_SIZE;
 use litebox_common_linux::{
     AccessFlags, AtFlags, EfdFlags, EpollCreateFlags, FcntlArg, FileDescriptorFlags, FileStat,
     InodeType, IoReadVec, IoWriteVec, IoctlArg, Statx, StatxMask, TimeParam, errno::Errno,
@@ -24,7 +23,9 @@ use litebox_common_linux::{
 };
 use thiserror::Error;
 
-use crate::{GlobalState, ShimFS, ShimPlatform, Task, UserPtr, UserPtrMut, syscalls::signal};
+use crate::{
+    FileFd, GlobalState, LinuxFS, ShimPlatform, Task, UserPtr, UserPtrMut, syscalls::signal,
+};
 use core::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy)]
@@ -45,26 +46,36 @@ impl From<litebox::fs::UserInfo> for AccessUserInfo {
 /// Task state shared by `CLONE_FS`.
 pub(crate) struct FsState<Platform: ShimPlatform> {
     umask: core::sync::atomic::AtomicU32,
-    /// The current working directory
-    ///
-    /// Must end with a '/'.
-    cwd: litebox::sync::RwLock<Platform, String>,
+    // XXX: the context also stores credentials, might need to reconsider design when implementing
+    // `setuid` and similar.
+    pub(crate) context: litebox::sync::RwLock<Platform, litebox::fs::resolver::Context>,
 }
 
 impl<Platform: ShimPlatform> Clone for FsState<Platform> {
     fn clone(&self) -> Self {
         Self {
             umask: self.umask.load(Ordering::Relaxed).into(),
-            cwd: litebox::sync::RwLock::new(self.cwd.read().clone()),
+            context: litebox::sync::RwLock::new(self.context.read().clone()),
         }
     }
 }
 
 impl<Platform: ShimPlatform> FsState<Platform> {
-    pub fn new() -> Self {
+    /// Create the state for a task running as `credentials`.
+    pub fn new(credentials: &super::process::Credentials) -> Self {
+        let user_info = litebox::fs::UserInfo {
+            // XXX: Linux ids are 32-bit, but the core litebox file system uses 16-bit ones, so we
+            // may need to widen `UserInfo`.
+            user: u16::try_from(credentials.euid)
+                .unwrap_or_else(|_| unimplemented!("{}", credentials.euid)),
+            group: u16::try_from(credentials.egid)
+                .unwrap_or_else(|_| unimplemented!("{}", credentials.egid)),
+        };
+        let mut context = litebox::fs::resolver::Context::new();
+        context.set_acting_user(user_info);
         Self {
             umask: (Mode::WGRP | Mode::WOTH).bits().into(),
-            cwd: litebox::sync::RwLock::new(String::from("/")),
+            context: litebox::sync::RwLock::new(context),
         }
     }
 
@@ -74,16 +85,17 @@ impl<Platform: ShimPlatform> FsState<Platform> {
 }
 
 /// Task state shared by `CLONE_FILES`.
-pub(crate) struct FilesState<Platform: ShimPlatform, FS: ShimFS> {
+pub(crate) struct FilesState<Platform: ShimPlatform> {
     /// The filesystem implementation, shared across tasks that share file system.
-    pub(crate) fs: alloc::sync::Arc<FS>,
+    pub(crate) fs: alloc::sync::Arc<LinuxFS<Platform>>,
     pub(crate) raw_descriptor_store:
         litebox::sync::RwLock<Platform, litebox::fd::RawDescriptorStorage>,
+    /// Exclusive upper bound for raw file descriptor values.
     max_fd: AtomicUsize,
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> FilesState<Platform, FS> {
-    pub(crate) fn new(fs: alloc::sync::Arc<FS>) -> Self {
+impl<Platform: ShimPlatform> FilesState<Platform> {
+    pub(crate) fn new(fs: alloc::sync::Arc<LinuxFS<Platform>>) -> Self {
         Self {
             fs,
             raw_descriptor_store: litebox::sync::RwLock::new(
@@ -107,20 +119,131 @@ impl<Platform: ShimPlatform, FS: ShimFS> FilesState<Platform, FS> {
         self.insert_raw_fd_locked(&mut rds, typed_fd)
     }
 
-    fn insert_raw_fd_locked<Subsystem: FdEnabledSubsystem>(
+    pub(super) fn insert_raw_fd_locked<Subsystem: FdEnabledSubsystem>(
         &self,
         rds: &mut litebox::fd::RawDescriptorStorage,
         typed_fd: TypedFd<Subsystem>,
     ) -> Result<usize, TypedFd<Subsystem>> {
-        // XXX(jb): should we try to somehow enforce that it is set at the smallest
-        // available/unassigned FD number?
-        let raw_fd = rds.fd_into_raw_integer(typed_fd);
         let max_fd = self.max_fd.load(Ordering::Relaxed);
-        if raw_fd > max_fd {
-            let orig = rds.fd_consume_raw_integer::<Subsystem>(raw_fd).unwrap();
-            return Err(alloc::sync::Arc::into_inner(orig).unwrap());
+        self.insert_raw_fd_at_or_above_locked(rds, typed_fd, 0, max_fd)
+    }
+
+    fn insert_raw_fd_at_or_above<Subsystem: FdEnabledSubsystem>(
+        &self,
+        typed_fd: TypedFd<Subsystem>,
+        min_fd: usize,
+        max_fd: usize,
+    ) -> Result<usize, TypedFd<Subsystem>> {
+        let mut rds = self.raw_descriptor_store.write();
+        self.insert_raw_fd_at_or_above_locked(&mut rds, typed_fd, min_fd, max_fd)
+    }
+
+    fn insert_raw_fd_at_or_above_locked<Subsystem: FdEnabledSubsystem>(
+        &self,
+        rds: &mut litebox::fd::RawDescriptorStorage,
+        typed_fd: TypedFd<Subsystem>,
+        min_fd: usize,
+        max_fd: usize,
+    ) -> Result<usize, TypedFd<Subsystem>> {
+        if min_fd >= max_fd {
+            return Err(typed_fd);
         }
+
+        // XXX: Can clean+speed this up by exposing a new method at RawDescriptorStorage
+        let mut raw_fd = min_fd;
+        for occupied_raw_fd in rds.iter_alive().skip_while(|&fd| fd < min_fd) {
+            if occupied_raw_fd != raw_fd {
+                break;
+            }
+            raw_fd += 1;
+        }
+        if raw_fd >= max_fd {
+            return Err(typed_fd);
+        }
+        let success = rds.fd_into_specific_raw_integer(typed_fd, raw_fd);
+        assert!(success);
         Ok(raw_fd)
+    }
+}
+
+/// A raw fd resolved once into the subsystem that owns it.
+pub(crate) enum AnyTypedFd<Platform: ShimPlatform> {
+    Fs(alloc::sync::Arc<FileFd<Platform>>),
+    Network(alloc::sync::Arc<TypedFd<litebox::net::Network<Platform>>>),
+    Pipes(alloc::sync::Arc<TypedFd<litebox::pipes::Pipes<Platform>>>),
+    Eventfd(alloc::sync::Arc<TypedFd<super::eventfd::EventfdSubsystem<Platform>>>),
+    Epoll(alloc::sync::Arc<TypedFd<super::epoll::EpollSubsystem<Platform>>>),
+    Unix(alloc::sync::Arc<TypedFd<super::unix::UnixSocketSubsystem<Platform>>>),
+}
+
+/// Apply one subsystem-generic expression to whichever subsystem an [`AnyTypedFd`] holds.
+///
+/// Needed because a closure cannot be generic over the subsystem type.
+macro_rules! on_any_fd {
+    ($any:expr, |$fd:ident| $body:expr) => {
+        match $any {
+            AnyTypedFd::Fs($fd) => $body,
+            AnyTypedFd::Network($fd) => $body,
+            AnyTypedFd::Pipes($fd) => $body,
+            AnyTypedFd::Eventfd($fd) => $body,
+            AnyTypedFd::Epoll($fd) => $body,
+            AnyTypedFd::Unix($fd) => $body,
+        }
+    };
+}
+
+impl<Platform: ShimPlatform> AnyTypedFd<Platform> {
+    /// The subsystem backing this fd, for diagnostics.
+    pub(crate) fn subsystem_name(&self) -> &'static str {
+        match self {
+            Self::Fs(_) => "fs",
+            Self::Network(_) => "net",
+            Self::Pipes(_) => "pipes",
+            Self::Eventfd(_) => "eventfd",
+            Self::Epoll(_) => "epoll",
+            Self::Unix(_) => "unix",
+        }
+    }
+
+    /// The filesystem fd behind this descriptor, or `None` for every other subsystem.
+    pub(crate) fn as_fs(&self) -> Option<&FileFd<Platform>> {
+        match self {
+            Self::Fs(fd) => Some(fd),
+            _ => None,
+        }
+    }
+
+    /// Like [`Self::as_fs`], but fails with `otherwise` for non-filesystem descriptors.
+    pub(crate) fn fs_only(&self, otherwise: Errno) -> Result<&FileFd<Platform>, Errno> {
+        self.as_fs().ok_or(otherwise)
+    }
+
+    /// Run the handler matching this fd's subsystem.
+    pub(crate) fn dispatch<R>(
+        &self,
+        fs: impl FnOnce(&FileFd<Platform>) -> R,
+        net: impl FnOnce(&TypedFd<litebox::net::Network<Platform>>) -> R,
+        pipes: impl FnOnce(&TypedFd<litebox::pipes::Pipes<Platform>>) -> R,
+        eventfd: impl FnOnce(&TypedFd<super::eventfd::EventfdSubsystem<Platform>>) -> R,
+        epoll: impl FnOnce(&TypedFd<super::epoll::EpollSubsystem<Platform>>) -> R,
+        unix: impl FnOnce(&TypedFd<super::unix::UnixSocketSubsystem<Platform>>) -> R,
+    ) -> R {
+        match self {
+            Self::Fs(fd) => fs(fd),
+            Self::Network(fd) => net(fd),
+            Self::Pipes(fd) => pipes(fd),
+            Self::Eventfd(fd) => eventfd(fd),
+            Self::Epoll(fd) => epoll(fd),
+            Self::Unix(fd) => unix(fd),
+        }
+    }
+}
+
+impl<Platform: ShimPlatform> core::fmt::Debug for AnyTypedFd<Platform> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_tuple("AnyTypedFd")
+            .field(&self.subsystem_name())
+            .finish()
     }
 }
 
@@ -128,14 +251,14 @@ impl<Platform: ShimPlatform, FS: ShimFS> FilesState<Platform, FS> {
 #[derive(Debug)]
 enum FsPath {
     /// Absolute path
-    Absolute { path: CString },
+    Absolute { path: String },
     /// Current working directory
     Cwd,
     /// Path is relative to a file descriptor
     #[expect(dead_code, reason = "currently unused, might want to use later")]
-    FdRelative { fd: u32, path: CString },
+    FdRelative { fd: i32, path: String },
     /// Fd
-    Fd(u32),
+    Fd(i32),
 }
 
 /// Maximum size of a file path
@@ -145,71 +268,82 @@ impl FsPath {
     /// Create a new `FsPath` from a dirfd and path.
     ///
     /// CWD-relative paths are resolved immediately to absolute paths.
-    fn new(
-        dirfd: i32,
-        path: impl path::Arg,
-        get_cwd: impl FnOnce() -> String,
-    ) -> Result<Self, Errno> {
-        let path_str = path.as_rust_str()?;
-        if path_str.len() > PATH_MAX {
+    fn new(dirfd: i32, path: &str, get_cwd: impl FnOnce() -> String) -> Result<Self, Errno> {
+        if path.len() > PATH_MAX {
             return Err(Errno::ENAMETOOLONG);
         }
-        let fs_path = if path_str.starts_with('/') {
-            let cpath = path.to_c_str()?.into_owned();
-            FsPath::Absolute { path: cpath }
+        let fs_path = if path.starts_with('/') {
+            FsPath::Absolute { path: path.into() }
         } else if dirfd >= 0 {
-            let dirfd = u32::try_from(dirfd).expect("dirfd >= 0");
-            if path_str.is_empty() {
+            if path.is_empty() {
                 FsPath::Fd(dirfd)
             } else {
-                let cpath = path.to_c_str()?.into_owned();
                 FsPath::FdRelative {
                     fd: dirfd,
-                    path: cpath,
+                    path: path.into(),
                 }
             }
         } else if dirfd == litebox_common_linux::AT_FDCWD {
-            if path_str.is_empty() {
+            if path.is_empty() {
                 FsPath::Cwd
             } else {
                 // Resolve CWD-relative path to absolute.
                 let mut abs = get_cwd();
-                abs.push_str(path_str);
-                let cpath = CString::new(abs).map_err(|_| Errno::EINVAL)?;
-                FsPath::Absolute { path: cpath }
+                abs.push_str(path);
+                FsPath::Absolute { path: abs }
             }
         } else {
             return Err(Errno::EBADF);
         };
+        match &fs_path {
+            FsPath::Absolute { path } | FsPath::FdRelative { path, .. } if path.contains('\0') => {
+                return Err(Errno::EINVAL);
+            }
+            _ => {}
+        }
         Ok(fs_path)
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     fn get_umask(&self) -> Mode {
         self.fs.borrow().umask()
     }
 
+    /// The current working directory, as a prefix that a relative path can be appended to.
+    ///
+    /// Always ends with a `/`.
+    fn cwd_prefix(&self) -> String {
+        let mut cwd = self.fs.borrow().context.read().cwd().to_string();
+        if !cwd.ends_with('/') {
+            cwd.push('/');
+        }
+        cwd
+    }
+
     /// Resolve a path against the current working directory.
-    pub(crate) fn resolve_path(&self, path: impl path::Arg) -> Result<CString, Errno> {
-        let path_str = path.as_rust_str().map_err(|_| Errno::EINVAL)?;
-        if path_str.is_empty() {
+    pub(crate) fn resolve_path(&self, path: &str) -> Result<String, Errno> {
+        if path.is_empty() {
             return Err(Errno::ENOENT);
         }
-        if path_str.starts_with('/') {
-            CString::new(path_str.to_string()).map_err(|_| Errno::EINVAL)
+        let path = if path.starts_with('/') {
+            String::from(path)
         } else {
-            let mut cwd = self.fs.borrow().cwd.read().clone();
-            cwd.push_str(path_str);
-            CString::new(cwd).map_err(|_| Errno::EINVAL)
+            let mut cwd = self.cwd_prefix();
+            cwd.push_str(path);
+            cwd
+        };
+        if path.contains('\0') {
+            return Err(Errno::EINVAL);
         }
+        Ok(path)
     }
 
     /// Resolve a path relative to a dirfd.
     ///
     /// Note that an empty path is not valid for this function, and will be rejected with `ENOENT`.
-    fn resolve_path_at(&self, dirfd: i32, pathname: impl path::Arg) -> Result<CString, Errno> {
-        let get_cwd = || self.fs.borrow().cwd.read().clone();
+    fn resolve_path_at(&self, dirfd: i32, pathname: &str) -> Result<String, Errno> {
+        let get_cwd = || self.cwd_prefix();
         let fs_path = FsPath::new(dirfd, pathname, get_cwd)?;
         match fs_path {
             FsPath::Absolute { path } => Ok(path),
@@ -223,30 +357,48 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
     pub(crate) fn do_open(
         &self,
-        path: impl path::Arg,
+        path: &str,
         flags: OFlags,
         mode: Mode,
-    ) -> Result<TypedFd<FS>, Errno> {
+    ) -> Result<FileFd<Platform>, Errno> {
         let mode = mode & !self.get_umask();
-        self.files
-            .borrow()
+        let files = self.files.borrow();
+        let fs = self.fs.borrow();
+        let context = fs.context.read();
+        let file = files
             .fs
-            .open(path, flags - OFlags::CLOEXEC, mode)
-            .map_err(Errno::from)
+            .open(&context, path, flags - OFlags::CLOEXEC, mode)
+            .map_err(Errno::from)?;
+        if flags.intersects(OFlags::WRONLY | OFlags::RDWR)
+            && !flags.contains(OFlags::PATH)
+            && files
+                .fs
+                .fd_file_status(&file)
+                .map_err(|error| {
+                    files.fs.close(&file).unwrap();
+                    Errno::from(error)
+                })?
+                .file_type
+                == litebox::fs::FileType::Directory
+        {
+            files.fs.close(&file).unwrap();
+            return Err(Errno::EISDIR);
+        }
+        Ok(file)
     }
 
     fn do_openat(
         &self,
         dirfd: i32,
-        pathname: impl path::Arg,
+        pathname: &str,
         flags: OFlags,
         mode: Mode,
-    ) -> Result<TypedFd<FS>, Errno> {
+    ) -> Result<FileFd<Platform>, Errno> {
         let path = self.resolve_path_at(dirfd, pathname)?;
-        self.do_open(path, flags, mode)
+        self.do_open(&path, flags, mode)
     }
 
-    fn insert_raw_file_fd(&self, file: TypedFd<FS>, flags: OFlags) -> Result<u32, Errno> {
+    fn insert_raw_file_fd(&self, file: FileFd<Platform>, flags: OFlags) -> Result<u32, Errno> {
         if flags.contains(OFlags::CLOEXEC) {
             let None = self
                 .global
@@ -277,9 +429,9 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     }
 
     /// Handle syscall `open`
-    pub fn sys_open(&self, path: impl path::Arg, flags: OFlags, mode: Mode) -> Result<u32, Errno> {
+    pub fn sys_open(&self, path: &str, flags: OFlags, mode: Mode) -> Result<u32, Errno> {
         let path = self.resolve_path(path)?;
-        let file = self.do_open(path, flags, mode)?;
+        let file = self.do_open(&path, flags, mode)?;
         self.insert_raw_file_fd(file, flags)
     }
 
@@ -287,7 +439,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     pub fn sys_openat(
         &self,
         dirfd: i32,
-        pathname: impl path::Arg,
+        pathname: &str,
         flags: OFlags,
         mode: Mode,
     ) -> Result<u32, Errno> {
@@ -297,28 +449,23 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
     /// Handle syscall `ftruncate`
     pub(crate) fn sys_ftruncate(&self, fd: i32, length: usize) -> Result<(), Errno> {
-        let Ok(raw_fd) = u32::try_from(fd).and_then(usize::try_from) else {
-            return Err(Errno::EBADF);
-        };
         let files = self.files.borrow();
-        files
-            .run_on_raw_fd(
-                raw_fd,
-                |fd| files.fs.truncate(fd, length, false).map_err(Errno::from),
-                |_fd| todo!("net"),
-                |_fd| todo!("pipes"),
-                |_fd| Err(Errno::EINVAL),
-                |_fd| Err(Errno::EINVAL),
-                |_fd| Err(Errno::EINVAL),
-            )
-            .flatten()
+        let fd = files.typed_fd(fd)?;
+        fd.dispatch(
+            |fd| files.fs.truncate(fd, length, false).map_err(Errno::from),
+            |_fd| todo!("net"),
+            |_fd| todo!("pipes"),
+            |_fd| Err(Errno::EINVAL),
+            |_fd| Err(Errno::EINVAL),
+            |_fd| Err(Errno::EINVAL),
+        )
     }
 
     /// Handle syscall `mknodat` — create a filesystem node.
     pub(crate) fn sys_mknodat(
         &self,
         dirfd: i32,
-        pathname: impl path::Arg,
+        pathname: &str,
         mode_and_type: u32,
         _dev: u32,
     ) -> Result<(), Errno> {
@@ -358,7 +505,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     pub(crate) fn sys_unlinkat(
         &self,
         dirfd: i32,
-        pathname: impl path::Arg,
+        pathname: &str,
         flags: AtFlags,
     ) -> Result<(), Errno> {
         if flags.intersects(AtFlags::AT_REMOVEDIR.complement()) {
@@ -366,10 +513,13 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
 
         let path = self.resolve_path_at(dirfd, pathname)?;
+        let files = self.files.borrow();
+        let fs = self.fs.borrow();
+        let context = fs.context.read();
         if flags.contains(AtFlags::AT_REMOVEDIR) {
-            self.files.borrow().fs.rmdir(path).map_err(Errno::from)
+            files.fs.rmdir(&context, &path).map_err(Errno::from)
         } else {
-            self.files.borrow().fs.unlink(path).map_err(Errno::from)
+            files.fs.unlink(&context, &path).map_err(Errno::from)
         }
     }
 
@@ -378,14 +528,13 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     /// `offset` is an optional offset to read from. If `None`, it will read from the current file position.
     /// If `Some`, it will read from the specified offset without changing the current file position.
     pub fn sys_read(&self, fd: i32, buf: &mut [u8], offset: Option<usize>) -> Result<usize, Errno> {
-        let Ok(raw_fd) = u32::try_from(fd) else {
-            return Err(Errno::EBADF);
-        };
-        self.do_read(raw_fd, buf, offset)
+        let fd = self.typed_fd(fd)?;
+        self.do_read(&fd, buf, offset)
     }
+
     pub(crate) fn do_read(
         &self,
-        fd: u32,
+        fd: &AnyTypedFd<Platform>,
         buf: &mut [u8],
         offset: Option<usize>,
     ) -> Result<usize, Errno> {
@@ -393,72 +542,68 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         // We need to do this cell dance because otherwise Rust can't recognize that the two
         // closures are mutually exclusive.
         let buf: core::cell::RefCell<&mut [u8]> = core::cell::RefCell::new(buf);
-        let n = files
-            .run_on_raw_fd(
-                fd as usize,
-                |fd| {
-                    files
-                        .fs
-                        .read(fd, &mut buf.borrow_mut(), offset)
-                        .map_err(Errno::from)
-                },
-                |fd| {
-                    espipe_for_non_seekable_offset(offset)?;
-                    self.global.receive(
+        let result = fd.dispatch(
+            |fd| {
+                files
+                    .fs
+                    .read(fd, &mut buf.borrow_mut(), offset)
+                    .map_err(Errno::from)
+            },
+            |fd| {
+                espipe_for_non_seekable_offset(offset)?;
+                self.global.receive(
+                    &self.wait_cx(),
+                    fd,
+                    &mut buf.borrow_mut(),
+                    litebox_common_linux::ReceiveFlags::empty(),
+                    None,
+                )
+            },
+            |fd| {
+                espipe_for_non_seekable_offset(offset)?;
+                self.global
+                    .read_linux_pipe(&self.wait_cx(), fd, &mut buf.borrow_mut())
+            },
+            |fd| {
+                espipe_for_non_seekable_offset(offset)?;
+                let handle = self
+                    .global
+                    .litebox
+                    .descriptor_table()
+                    .entry_handle(fd)
+                    .ok_or(Errno::EBADF)?;
+                handle.with_entry(|file| {
+                    let buf = &mut buf.borrow_mut();
+                    if buf.len() < size_of::<u64>() {
+                        return Err(Errno::EINVAL);
+                    }
+                    let value = file.read(&self.wait_cx())?;
+                    buf[..size_of::<u64>()].copy_from_slice(&value.to_le_bytes());
+                    Ok(size_of::<u64>())
+                })
+            },
+            |_fd| Err(Errno::EINVAL),
+            |fd| {
+                espipe_for_non_seekable_offset(offset)?;
+                let handle = self
+                    .global
+                    .litebox
+                    .descriptor_table()
+                    .entry_handle(fd)
+                    .ok_or(Errno::EBADF)?;
+                handle.with_entry(|file| {
+                    file.recvfrom(
                         &self.wait_cx(),
-                        fd,
                         &mut buf.borrow_mut(),
                         litebox_common_linux::ReceiveFlags::empty(),
                         None,
                     )
-                },
-                |fd| {
-                    espipe_for_non_seekable_offset(offset)?;
-                    self.global
-                        .read_linux_pipe(&self.wait_cx(), fd, &mut buf.borrow_mut())
-                },
-                |fd| {
-                    let handle = self
-                        .global
-                        .litebox
-                        .descriptor_table()
-                        .entry_handle(fd)
-                        .ok_or(Errno::EBADF)?;
-                    espipe_for_non_seekable_offset(offset)?;
-                    handle.with_entry(|file| {
-                        let buf = &mut buf.borrow_mut();
-                        if buf.len() < size_of::<u64>() {
-                            return Err(Errno::EINVAL);
-                        }
-                        let value = file.read(&self.wait_cx())?;
-                        buf[..size_of::<u64>()].copy_from_slice(&value.to_le_bytes());
-                        Ok(size_of::<u64>())
-                    })
-                },
-                |_fd| Err(Errno::EINVAL),
-                |fd| {
-                    let handle = self
-                        .global
-                        .litebox
-                        .descriptor_table()
-                        .entry_handle(fd)
-                        .ok_or(Errno::EBADF)?;
-                    espipe_for_non_seekable_offset(offset)?;
-                    handle.with_entry(|file| {
-                        file.recvfrom(
-                            &self.wait_cx(),
-                            &mut buf.borrow_mut(),
-                            litebox_common_linux::ReceiveFlags::empty(),
-                            None,
-                        )
-                    })
-                },
-            )
-            .flatten()?;
+                })
+            },
+        );
         // For datagrams, the returned size represents the actual size of the message,
         // which may be larger than the buffer size.
-        let capped_size = n.min(buf.borrow().len());
-        Ok(capped_size)
+        result.map(|size| size.min(buf.borrow().len()))
     }
 
     /// Handle syscall `write`
@@ -466,73 +611,78 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     /// `offset` is an optional offset to write to. If `None`, it will write to the current file position.
     /// If `Some`, it will write to the specified offset without changing the current file position.
     pub fn sys_write(&self, fd: i32, buf: &[u8], offset: Option<usize>) -> Result<usize, Errno> {
-        let Ok(raw_fd) = u32::try_from(fd).and_then(usize::try_from) else {
-            return Err(Errno::EBADF);
-        };
-        let files = self.files.borrow();
-        let res = files
-            .run_on_raw_fd(
-                raw_fd,
-                |fd| files.fs.write(fd, buf, offset).map_err(Errno::from),
-                |fd| {
-                    espipe_for_non_seekable_offset(offset)?;
-                    self.global.sendto(
-                        &self.wait_cx(),
-                        fd,
-                        buf,
-                        litebox_common_linux::SendFlags::empty(),
-                        None,
-                    )
-                },
-                |fd| {
-                    espipe_for_non_seekable_offset(offset)?;
-                    self.global.write_linux_pipe(&self.wait_cx(), fd, buf)
-                },
-                |fd| {
-                    let handle = self
-                        .global
-                        .litebox
-                        .descriptor_table()
-                        .entry_handle(fd)
-                        .ok_or(Errno::EBADF)?;
-                    espipe_for_non_seekable_offset(offset)?;
-                    handle.with_entry(|file| {
-                        if buf.len() < size_of::<u64>() {
-                            return Err(Errno::EINVAL);
-                        }
-                        let value: u64 = u64::from_le_bytes(
-                            buf[..size_of::<u64>()]
-                                .try_into()
-                                .map_err(|_| Errno::EINVAL)?,
-                        );
-                        file.write(&self.wait_cx(), value)
-                    })
-                },
-                |_fd| Err(Errno::EINVAL),
-                |fd| {
-                    let handle = self
-                        .global
-                        .litebox
-                        .descriptor_table()
-                        .entry_handle(fd)
-                        .ok_or(Errno::EBADF)?;
-                    espipe_for_non_seekable_offset(offset)?;
-                    handle.with_entry(|file| {
-                        file.sendto(self, buf, litebox_common_linux::SendFlags::empty(), None)
-                    })
-                },
-            )
-            .flatten();
-        if let Err(Errno::EPIPE) = res {
-            self.send_signal(Signal::SIGPIPE, signal::siginfo_kill(Signal::SIGPIPE));
-        }
-        res
+        let fd = self.typed_fd(fd)?;
+        self.do_write(&fd, buf, offset)
     }
 
-    /// Handle syscall `pread64`
-    pub fn sys_pread64(&self, fd: i32, buf: &mut [u8], offset: i64) -> Result<usize, Errno> {
-        let pos = usize::try_from(offset).map_err(|_| Errno::EINVAL)?;
-        self.sys_read(fd, buf, Some(pos))
+    fn do_write(
+        &self,
+        fd: &AnyTypedFd<Platform>,
+        buf: &[u8],
+        offset: Option<usize>,
+    ) -> Result<usize, Errno> {
+        let files = self.files.borrow();
+        // Classify sockets while writing: a concurrent `close` would fail a later lookup.
+        let is_datagram = core::cell::Cell::new(false);
+        let result = fd.dispatch(
+            |fd| files.fs.write(fd, buf, offset).map_err(Errno::from),
+            |fd| {
+                espipe_for_non_seekable_offset(offset)?;
+                is_datagram.set(!self.global.is_stream(fd)?);
+                self.global.sendto(
+                    &self.wait_cx(),
+                    fd,
+                    buf,
+                    litebox_common_linux::SendFlags::empty(),
+                    None,
+                )
+            },
+            |fd| {
+                espipe_for_non_seekable_offset(offset)?;
+                self.global.write_linux_pipe(&self.wait_cx(), fd, buf)
+            },
+            |fd| {
+                espipe_for_non_seekable_offset(offset)?;
+                let handle = self
+                    .global
+                    .litebox
+                    .descriptor_table()
+                    .entry_handle(fd)
+                    .ok_or(Errno::EBADF)?;
+                handle.with_entry(|file| {
+                    if buf.len() < size_of::<u64>() {
+                        return Err(Errno::EINVAL);
+                    }
+                    let value = u64::from_le_bytes(
+                        buf[..size_of::<u64>()]
+                            .try_into()
+                            .map_err(|_| Errno::EINVAL)?,
+                    );
+                    file.write(&self.wait_cx(), value)
+                })
+            },
+            |_fd| Err(Errno::EINVAL),
+            |fd| {
+                espipe_for_non_seekable_offset(offset)?;
+                let handle = self
+                    .global
+                    .litebox
+                    .descriptor_table()
+                    .entry_handle(fd)
+                    .ok_or(Errno::EBADF)?;
+                handle.with_entry(|file| {
+                    is_datagram.set(!file.is_stream());
+                    file.sendto(self, buf, litebox_common_linux::SendFlags::empty(), None)
+                })
+            },
+        );
+        // Like Linux, datagram sockets report EPIPE without raising SIGPIPE.
+        if let Err(Errno::EPIPE) = result
+            && !is_datagram.get()
+        {
+            self.send_signal(Signal::SIGPIPE, signal::siginfo_kill(Signal::SIGPIPE));
+        }
+        result
     }
 
     /// Handle syscall `pwrite64`
@@ -541,30 +691,23 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         self.sys_write(fd, buf, Some(pos))
     }
 
-    fn rewind_sendfile_in_fd(&self, in_raw_fd: usize, unread_n: usize) -> Result<(), Errno> {
+    fn rewind_sendfile_in_fd(
+        &self,
+        in_fd: &AnyTypedFd<Platform>,
+        unread_n: usize,
+    ) -> Result<(), Errno> {
         if unread_n == 0 {
             return Ok(());
         }
 
         let rewind = isize::try_from(unread_n).map_err(|_| Errno::EOVERFLOW)?;
+        let fd = in_fd.fs_only(Errno::EINVAL)?;
         let files = self.files.borrow();
         files
-            .run_on_raw_fd(
-                in_raw_fd,
-                |fd| {
-                    files
-                        .fs
-                        .seek(fd, -rewind, SeekWhence::RelativeToCurrentOffset)
-                        .map(|_| ())
-                        .map_err(Errno::from)
-                },
-                |_fd| Err(Errno::EINVAL),
-                |_fd| Err(Errno::EINVAL),
-                |_fd| Err(Errno::EINVAL),
-                |_fd| Err(Errno::EINVAL),
-                |_fd| Err(Errno::EINVAL),
-            )
-            .flatten()
+            .fs
+            .seek(fd, -rewind, SeekWhence::RelativeToCurrentOffset)
+            .map(|_| ())
+            .map_err(Errno::from)
     }
 
     /// Handle syscall `sendfile`
@@ -575,12 +718,10 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         offset_ptr: Option<UserPtrMut<i64>>,
         count: usize,
     ) -> Result<usize, Errno> {
-        let Ok(in_raw_fd) = u32::try_from(in_fd).and_then(usize::try_from) else {
-            return Err(Errno::EBADF);
-        };
-        // TODO: Linux rejects `sendfile` with `EINVAL` when `out_fd` has `O_APPEND` set.
-        self.check_raw_fd_exists(out_fd)?;
+        let typed_in_fd = self.typed_fd(in_fd)?;
+        let typed_out_fd = self.typed_fd(out_fd)?;
 
+        // TODO: Linux rejects `sendfile` with `EINVAL` when `out_fd` has `O_APPEND` set.
         let mut cur_off = offset_ptr
             .map(|p| {
                 let off = p.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
@@ -593,6 +734,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
         let mut kernel_buf = vec![0u8; count.min(PAGE_SIZE)];
         let mut total: usize = 0;
+        let files = self.files.borrow();
 
         while total < count {
             let to_read = (count - total).min(kernel_buf.len());
@@ -604,20 +746,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             } else {
                 Errno::EINVAL
             };
-            let read_result = {
-                let buf_slice = &mut kernel_buf[..to_read];
-                let files = self.files.borrow();
-                files
-                    .run_on_raw_fd(
-                        in_raw_fd,
-                        |fd| files.fs.read(fd, buf_slice, cur_off).map_err(Errno::from),
-                        |_fd| Err(non_fs_err),
-                        |_fd| Err(non_fs_err),
-                        |_fd| Err(non_fs_err),
-                        |_fd| Err(non_fs_err),
-                        |_fd| Err(non_fs_err),
-                    )
-                    .flatten()
+            let read_result = match typed_in_fd.as_fs() {
+                Some(fd) => files
+                    .fs
+                    .read(fd, &mut kernel_buf[..to_read], cur_off)
+                    .map_err(Errno::from),
+                None => Err(non_fs_err),
             };
             let read_n = match read_result {
                 Ok(0) => break,
@@ -626,12 +760,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 Err(_) => break,
             };
 
-            let write_result = self.sys_write(out_fd, &kernel_buf[..read_n], None);
+            let write_result = self.do_write(&typed_out_fd, &kernel_buf[..read_n], None);
             let write_n = match write_result {
                 Ok(n) => n,
                 Err(e) => {
                     if offset_ptr.is_none() {
-                        self.rewind_sendfile_in_fd(in_raw_fd, read_n)?;
+                        self.rewind_sendfile_in_fd(&typed_in_fd, read_n)?;
                     }
                     if total == 0 {
                         return Err(e);
@@ -642,11 +776,11 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
             total += write_n;
             if let Some(ref mut off) = cur_off {
-                *off += write_n;
+                *off = off.checked_add(write_n).ok_or(Errno::EOVERFLOW)?;
             }
             if write_n < read_n {
                 if offset_ptr.is_none() {
-                    self.rewind_sendfile_in_fd(in_raw_fd, read_n - write_n)?;
+                    self.rewind_sendfile_in_fd(&typed_in_fd, read_n - write_n)?;
                 }
                 break;
             }
@@ -682,71 +816,73 @@ pub(crate) fn try_into_whence(value: i16) -> Result<SeekWhence, i16> {
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `lseek`
     pub fn sys_lseek(&self, fd: i32, offset: isize, whence: SeekWhence) -> Result<usize, Errno> {
-        let Ok(raw_fd) = u32::try_from(fd).and_then(usize::try_from) else {
-            return Err(Errno::EBADF);
-        };
-        let files = self.files.borrow();
-        files
-            .run_on_raw_fd(
-                raw_fd,
-                |fd| match files.fs.seek(fd, offset, whence) {
-                    Ok(pos) => Ok(pos),
-                    Err(litebox::fs::errors::SeekError::NotAFile) => {
-                        let base: usize = match whence {
-                            SeekWhence::RelativeToBeginning => 0,
-                            SeekWhence::RelativeToCurrentOffset => self
-                                .global
-                                .litebox
-                                .descriptor_table()
-                                .with_metadata(fd, |off: &Diroff| off.0)
-                                .unwrap_or(0),
-                            SeekWhence::RelativeToEnd => {
-                                return Err(Errno::EINVAL);
-                            }
-                        };
-                        let new_pos = base.checked_add_signed(offset).ok_or(Errno::EINVAL)?;
-                        self.global
-                            .litebox
-                            .descriptor_table_mut()
-                            .set_fd_metadata(fd, Diroff(new_pos));
-                        Ok(new_pos)
-                    }
-                    Err(e) => Err(Errno::from(e)),
-                },
-                |_| Err(Errno::ESPIPE),
-                |_| Err(Errno::ESPIPE),
-                |_| Err(Errno::ESPIPE),
-                |_| Err(Errno::ESPIPE),
-                |_| Err(Errno::ESPIPE),
-            )
-            .flatten()
+        let fd = self.typed_fd(fd)?;
+        self.do_seek(&fd, offset, whence)
     }
 
-    fn do_mkdir(&self, pathname: impl path::Arg, mode: Mode) -> Result<(), Errno> {
+    pub(crate) fn do_seek(
+        &self,
+        fd: &AnyTypedFd<Platform>,
+        offset: isize,
+        whence: SeekWhence,
+    ) -> Result<usize, Errno> {
+        let fd = fd.fs_only(Errno::ESPIPE)?;
+        let files = self.files.borrow();
+        match files.fs.seek(fd, offset, whence) {
+            Ok(pos) => Ok(pos),
+            Err(litebox::fs::errors::SeekError::NotAFile) => {
+                let base = match whence {
+                    SeekWhence::RelativeToBeginning => 0,
+                    SeekWhence::RelativeToCurrentOffset => self
+                        .global
+                        .litebox
+                        .descriptor_table()
+                        .with_metadata(fd, |off: &Diroff| off.0)
+                        .unwrap_or(0),
+                    SeekWhence::RelativeToEnd => return Err(Errno::EINVAL),
+                };
+                let new_pos = base.checked_add_signed(offset).ok_or(Errno::EINVAL)?;
+                self.global
+                    .litebox
+                    .descriptor_table_mut()
+                    .set_entry_metadata(fd, Diroff(new_pos));
+                Ok(new_pos)
+            }
+            Err(error) => Err(Errno::from(error)),
+        }
+    }
+
+    fn do_mkdir(&self, pathname: &str, mode: Mode) -> Result<(), Errno> {
         let mode = mode & !self.get_umask();
-        self.files
-            .borrow()
+        let files = self.files.borrow();
+        let fs = self.fs.borrow();
+        let context = fs.context.read();
+        files
             .fs
-            .mkdir(pathname, mode)
+            .mkdir(&context, pathname, mode)
             .map_err(Errno::from)
     }
 
     /// Handle syscall `mkdirat`
-    pub(crate) fn sys_mkdirat(
-        &self,
-        dirfd: i32,
-        pathname: impl path::Arg,
-        mode: u32,
-    ) -> Result<(), Errno> {
+    pub(crate) fn sys_mkdirat(&self, dirfd: i32, pathname: &str, mode: u32) -> Result<(), Errno> {
         let pathname = self.resolve_path_at(dirfd, pathname)?;
-        self.do_mkdir(pathname, Mode::from_bits_retain(mode))
+        self.do_mkdir(&pathname, Mode::from_bits_retain(mode))
     }
 
     pub(crate) fn do_close(&self, raw_fd: usize) -> Result<(), Errno> {
-        self.do_close_and_replace::<FS>(raw_fd, None)
+        self.do_close_and_replace::<LinuxFS<Platform>>(raw_fd, None)
+    }
+
+    pub(super) fn remove_and_drop_descriptor<S: FdEnabledSubsystem>(&self, fd: &TypedFd<S>) {
+        let entry = {
+            let mut dt = self.global.litebox.descriptor_table_mut();
+            dt.remove(fd)
+        };
+        // do not hold any locks while dropping the entry
+        drop(entry);
     }
 
     /// Close the file at `raw_fd` and optionally place a new file in the same slot.
@@ -757,19 +893,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         raw_fd: usize,
         replace: Option<TypedFd<S>>,
     ) -> Result<(), Errno> {
-        enum ConsumedFd<Platform: ShimPlatform, FS: ShimFS> {
-            Fs(alloc::sync::Arc<TypedFd<FS>>),
-            Network(alloc::sync::Arc<TypedFd<litebox::net::Network<Platform>>>),
-            Pipes(alloc::sync::Arc<TypedFd<litebox::pipes::Pipes<Platform>>>),
-            Eventfd(alloc::sync::Arc<TypedFd<super::eventfd::EventfdSubsystem<Platform>>>),
-            Epoll(alloc::sync::Arc<TypedFd<super::epoll::EpollSubsystem<Platform, FS>>>),
-            Unix(alloc::sync::Arc<TypedFd<super::unix::UnixSocketSubsystem<Platform, FS>>>),
-        }
-
         let files = self.files.borrow();
         let mut rds = files.raw_descriptor_store.write();
-        let consumed: ConsumedFd<Platform, FS> = match rds.fd_consume_raw_integer::<FS>(raw_fd) {
-            Ok(fd) => ConsumedFd::Fs(fd),
+        let consumed: AnyTypedFd<Platform> = match rds
+            .fd_consume_raw_integer::<LinuxFS<Platform>>(raw_fd)
+        {
+            Ok(fd) => AnyTypedFd::Fs(fd),
             Err(litebox::fd::ErrRawIntFd::NotFound) => {
                 if let Some(new_fd) = replace {
                     let success = rds.fd_into_specific_raw_integer(new_fd, raw_fd);
@@ -781,25 +910,23 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 if let Ok(fd) =
                     rds.fd_consume_raw_integer::<litebox::net::Network<Platform>>(raw_fd)
                 {
-                    ConsumedFd::Network(fd)
+                    AnyTypedFd::Network(fd)
                 } else if let Ok(fd) =
                     rds.fd_consume_raw_integer::<litebox::pipes::Pipes<Platform>>(raw_fd)
                 {
-                    ConsumedFd::Pipes(fd)
+                    AnyTypedFd::Pipes(fd)
                 } else if let Ok(fd) =
                     rds.fd_consume_raw_integer::<super::eventfd::EventfdSubsystem<Platform>>(raw_fd)
                 {
-                    ConsumedFd::Eventfd(fd)
+                    AnyTypedFd::Eventfd(fd)
                 } else if let Ok(fd) =
-                    rds.fd_consume_raw_integer::<super::epoll::EpollSubsystem<Platform, FS>>(raw_fd)
+                    rds.fd_consume_raw_integer::<super::epoll::EpollSubsystem<Platform>>(raw_fd)
                 {
-                    ConsumedFd::Epoll(fd)
-                } else if let Ok(fd) = rds
-                    .fd_consume_raw_integer::<super::unix::UnixSocketSubsystem<Platform, FS>>(
-                        raw_fd,
-                    )
+                    AnyTypedFd::Epoll(fd)
+                } else if let Ok(fd) =
+                    rds.fd_consume_raw_integer::<super::unix::UnixSocketSubsystem<Platform>>(raw_fd)
                 {
-                    ConsumedFd::Unix(fd)
+                    AnyTypedFd::Unix(fd)
                 } else {
                     unreachable!("all subsystems covered")
                 }
@@ -817,39 +944,23 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         drop(rds);
 
         match consumed {
-            ConsumedFd::Fs(fd) => {
-                if let Ok(raw_fd) = i32::try_from(raw_fd) {
-                    self.finalize_elf_patch(raw_fd);
-                }
-                files.fs.close(&fd).map_err(Errno::from)
+            AnyTypedFd::Fs(fd) => {
+                let result = files.fs.close(&fd).map_err(Errno::from);
+                self.finalize_elf_patch(fd);
+                result
             }
-            ConsumedFd::Network(fd) => self.global.close_socket(&self.wait_cx(), fd),
-            ConsumedFd::Pipes(fd) => self.global.close_linux_pipe(&fd),
-            ConsumedFd::Eventfd(fd) => {
-                let entry = {
-                    let mut dt = self.global.litebox.descriptor_table_mut();
-                    dt.remove(&fd)
-                };
-                // do not hold any locks while dropping the entry
-                drop(entry);
+            AnyTypedFd::Network(fd) => self.global.close_socket(&self.wait_cx(), fd),
+            AnyTypedFd::Pipes(fd) => self.global.close_linux_pipe(&fd),
+            AnyTypedFd::Eventfd(fd) => {
+                self.remove_and_drop_descriptor(&fd);
                 Ok(())
             }
-            ConsumedFd::Epoll(fd) => {
-                let entry = {
-                    let mut dt = self.global.litebox.descriptor_table_mut();
-                    dt.remove(&fd)
-                };
-                // do not hold any locks while dropping the entry
-                drop(entry);
+            AnyTypedFd::Epoll(fd) => {
+                self.remove_and_drop_descriptor(&fd);
                 Ok(())
             }
-            ConsumedFd::Unix(fd) => {
-                let entry = {
-                    let mut dt = self.global.litebox.descriptor_table_mut();
-                    dt.remove(&fd)
-                };
-                // do not hold any locks while dropping the entry
-                drop(entry);
+            AnyTypedFd::Unix(fd) => {
+                self.remove_and_drop_descriptor(&fd);
                 Ok(())
             }
         }
@@ -857,10 +968,21 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
     /// Handle syscall `close`
     pub(crate) fn sys_close(&self, fd: i32) -> Result<(), Errno> {
-        let Ok(raw_fd) = u32::try_from(fd).and_then(usize::try_from) else {
-            return Err(Errno::EBADF);
-        };
+        let raw_fd = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
         self.do_close(raw_fd)
+    }
+
+    /// Resolve a userland fd number into the subsystem that owns it.
+    pub(crate) fn typed_fd(&self, fd: i32) -> Result<AnyTypedFd<Platform>, Errno> {
+        self.files.borrow().typed_fd(fd)
+    }
+
+    pub(crate) fn with_typed_fd<R>(
+        &self,
+        fd: i32,
+        f: impl FnOnce(&AnyTypedFd<Platform>) -> Result<R, Errno>,
+    ) -> Result<R, Errno> {
+        f(&self.typed_fd(fd)?)
     }
 
     /// Handle syscall `preadv`
@@ -872,15 +994,16 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         offset: i64,
     ) -> Result<usize, Errno> {
         let base_offset = usize::try_from(offset).map_err(|_| Errno::EINVAL)?;
-        self.check_raw_fd_exists(fd)?;
-        check_iovcnt(iovcnt)?;
-        let iovs: &[IoReadVec] = &iovec
-            .to_owned_slice::<Platform>(iovcnt)
-            .ok_or(Errno::EFAULT)?;
-        let mut kernel_buffer = vec![0u8; PAGE_SIZE];
-        read_from_iovec::<_, Platform>(iovs, &mut kernel_buffer, |buf, total| {
-            let cur_offset = base_offset.checked_add(total).ok_or(Errno::EOVERFLOW)?;
-            self.sys_read(fd, buf, Some(cur_offset))
+        self.with_typed_fd(fd, |fd| {
+            check_iovcnt(iovcnt)?;
+            let iovs: &[IoReadVec] = &iovec
+                .to_owned_slice::<Platform>(iovcnt)
+                .ok_or(Errno::EFAULT)?;
+            let mut kernel_buffer = vec![0u8; PAGE_SIZE];
+            read_from_iovec::<_, Platform>(iovs, &mut kernel_buffer, |buf, total| {
+                let cur_offset = base_offset.checked_add(total).ok_or(Errno::EOVERFLOW)?;
+                self.do_read(fd, buf, Some(cur_offset))
+            })
         })
     }
 
@@ -893,15 +1016,16 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         offset: i64,
     ) -> Result<usize, Errno> {
         let base_offset = usize::try_from(offset).map_err(|_| Errno::EINVAL)?;
-        self.check_raw_fd_exists(fd)?;
-        check_iovcnt(iovcnt)?;
-        let iovs: &[IoWriteVec] = &iovec
-            .to_owned_slice::<Platform>(iovcnt)
-            .ok_or(Errno::EFAULT)?;
-        // TODO: Linux ignores pwritev's offset for O_APPEND files; see the O_APPEND bug documented in pwrite(2).
-        write_to_iovec::<_, Platform>(iovs, |buf, total| {
-            let cur_offset = base_offset.checked_add(total).ok_or(Errno::EOVERFLOW)?;
-            self.sys_write(fd, buf, Some(cur_offset))
+        self.with_typed_fd(fd, |fd| {
+            check_iovcnt(iovcnt)?;
+            let iovs: &[IoWriteVec] = &iovec
+                .to_owned_slice::<Platform>(iovcnt)
+                .ok_or(Errno::EFAULT)?;
+            // TODO: Linux ignores pwritev's offset for O_APPEND files; see the O_APPEND bug documented in pwrite(2).
+            write_to_iovec::<_, Platform>(iovs, |buf, total| {
+                let cur_offset = base_offset.checked_add(total).ok_or(Errno::EOVERFLOW)?;
+                self.do_write(fd, buf, Some(cur_offset))
+            })
         })
     }
 
@@ -912,36 +1036,97 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         iovec: UserPtr<IoReadVec>,
         iovcnt: usize,
     ) -> Result<usize, Errno> {
-        self.check_raw_fd_exists(fd)?;
-        check_iovcnt(iovcnt)?;
-        let iovs: &[IoReadVec] = &iovec
-            .to_owned_slice::<Platform>(iovcnt)
-            .ok_or(Errno::EFAULT)?;
-        let mut kernel_buffer = vec![0u8; PAGE_SIZE];
-        // TODO: The data transfers performed by readv() and writev() are atomic: the data
-        // written by writev() is written as a single block that is not intermingled with
-        // output from writes in other processes
-        read_from_iovec::<_, Platform>(iovs, &mut kernel_buffer, |buf, _total| {
-            self.sys_read(fd, buf, None)
+        self.with_typed_fd(fd, |fd| {
+            check_iovcnt(iovcnt)?;
+            let iovs: &[IoReadVec] = &iovec
+                .to_owned_slice::<Platform>(iovcnt)
+                .ok_or(Errno::EFAULT)?;
+            if self.is_datagram_socket(fd) {
+                return read_datagram_from_iovec::<Platform>(iovs, |buf| {
+                    self.do_read(fd, buf, None)
+                });
+            }
+            let mut kernel_buffer = vec![0u8; PAGE_SIZE];
+            // TODO: The data transfers performed by readv() and writev() are atomic: the data
+            // written by writev() is written as a single block that is not intermingled with
+            // output from writes in other processes
+            read_from_iovec::<_, Platform>(iovs, &mut kernel_buffer, |buf, _total| {
+                self.do_read(fd, buf, None)
+            })
         })
+    }
+
+    /// Whether `fd` is a datagram socket, whose `readv` and `writev` must move
+    /// one whole datagram rather than one datagram per iovec.
+    fn is_datagram_socket(&self, fd: &AnyTypedFd<Platform>) -> bool {
+        match fd {
+            AnyTypedFd::Network(fd) => self.global.is_stream(fd).is_ok_and(|is_stream| !is_stream),
+            AnyTypedFd::Unix(fd) => {
+                let handle = self.global.litebox.descriptor_table().entry_handle(fd);
+                handle.is_some_and(|handle| handle.with_entry(|socket| !socket.is_stream()))
+            }
+            _ => false,
+        }
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
-    fn check_raw_fd_exists(&self, fd: i32) -> Result<(), Errno> {
-        let raw_fd = usize::try_from(fd).map_err(|_| Errno::EBADF)?;
-        if self
-            .files
-            .borrow()
-            .raw_descriptor_store
-            .read()
-            .is_alive(raw_fd)
-        {
-            Ok(())
-        } else {
-            Err(Errno::EBADF)
+/// Receives one datagram with `receive` and scatters it across `iovs`.
+fn read_datagram_from_iovec<Platform: ShimPlatform>(
+    iovs: &[IoReadVec],
+    receive: impl FnOnce(&mut [u8]) -> Result<usize, Errno>,
+) -> Result<usize, Errno> {
+    check_iov_lens(iovs.iter().map(|iov| iov.iov_len))?;
+    let capacity = iovs.iter().map(|iov| iov.iov_len).sum::<usize>();
+    if capacity == 0 {
+        return Ok(0);
+    }
+    // Like `read`, bound the staging buffer rather than trusting the iovec capacity.
+    let capacity = capacity.min(crate::MAX_KERNEL_BUF_SIZE);
+    let mut buffer = alloc::vec::Vec::new();
+    buffer
+        .try_reserve_exact(capacity)
+        .map_err(|_| Errno::ENOMEM)?;
+    buffer.resize(capacity, 0);
+    let received = receive(&mut buffer)?.min(buffer.len());
+    let mut copied = 0;
+    for iov in iovs {
+        if copied == received {
+            break;
+        }
+        let length = (received - copied).min(iov.iov_len);
+        iov.iov_base
+            .copy_from_slice::<Platform>(0, &buffer[copied..copied + length])
+            .ok_or(Errno::EFAULT)?;
+        copied += length;
+    }
+    Ok(received)
+}
+
+/// Gathers `iovs` into one datagram and sends it with `send`.
+fn write_datagram_to_iovec<Platform: ShimPlatform>(
+    iovs: &[IoWriteVec],
+    send: impl FnOnce(&[u8]) -> Result<usize, Errno>,
+) -> Result<usize, Errno> {
+    check_iov_lens(iovs.iter().map(|iov| iov.iov_len))?;
+    let length = iovs.iter().map(|iov| iov.iov_len).sum::<usize>();
+    if length == 0 {
+        return Ok(0);
+    }
+    let mut buffer = alloc::vec::Vec::new();
+    buffer
+        .try_reserve_exact(length)
+        .map_err(|_| Errno::ENOMEM)?;
+    for iov in iovs {
+        for offset in 0..iov.iov_len {
+            let offset = isize::try_from(offset).map_err(|_| Errno::EFAULT)?;
+            buffer.push(
+                iov.iov_base
+                    .read_at_offset::<Platform>(offset)
+                    .ok_or(Errno::EFAULT)?,
+            );
         }
     }
+    send(&buffer)
 }
 
 /// Linux's `IOV_MAX` / `UIO_MAXIOV`: the kernel rejects iovec counts above this
@@ -1065,7 +1250,7 @@ where
     Ok(total_written)
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `writev`
     pub(crate) fn sys_writev(
         &self,
@@ -1073,15 +1258,21 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         iovec: UserPtr<IoWriteVec>,
         iovcnt: usize,
     ) -> Result<usize, Errno> {
-        self.check_raw_fd_exists(fd)?;
-        check_iovcnt(iovcnt)?;
-        let iovs: &[IoWriteVec] = &iovec
-            .to_owned_slice::<Platform>(iovcnt)
-            .ok_or(Errno::EFAULT)?;
-        // TODO: The data transfers performed by readv() and writev() are atomic: the data
-        // written by writev() is written as a single block that is not intermingled with
-        // output from writes in other processes
-        write_to_iovec::<_, Platform>(iovs, |buf, _total| self.sys_write(fd, buf, None))
+        self.with_typed_fd(fd, |fd| {
+            check_iovcnt(iovcnt)?;
+            let iovs: &[IoWriteVec] = &iovec
+                .to_owned_slice::<Platform>(iovcnt)
+                .ok_or(Errno::EFAULT)?;
+            if self.is_datagram_socket(fd) {
+                return write_datagram_to_iovec::<Platform>(iovs, |buf| {
+                    self.do_write(fd, buf, None)
+                });
+            }
+            // TODO: The data transfers performed by readv() and writev() are atomic: the data
+            // written by writev() is written as a single block that is not intermingled with
+            // output from writes in other processes
+            write_to_iovec::<_, Platform>(iovs, |buf, _total| self.do_write(fd, buf, None))
+        })
     }
 
     fn validate_access_mode(mode: &AccessFlags) -> Result<(), Errno> {
@@ -1146,11 +1337,17 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
     fn do_access(
         &self,
-        pathname: impl path::Arg,
+        pathname: &str,
         mode: AccessFlags,
         caller: AccessUserInfo,
+        follow_symlink: bool,
     ) -> Result<(), Errno> {
-        let status = self.files.borrow().fs.file_status(pathname)?;
+        let status = {
+            let files = self.files.borrow();
+            let fs = self.fs.borrow();
+            let context = fs.context.read();
+            files.fs.file_status(&context, pathname, follow_symlink)?
+        };
         let owner = status.owner.into();
         Self::do_access_mode(status.mode, owner, caller, &mode)
     }
@@ -1159,30 +1356,29 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     pub(crate) fn sys_faccessat(
         &self,
         dirfd: i32,
-        pathname: impl path::Arg,
+        pathname: &str,
         mode: AccessFlags,
         flags: AtFlags,
     ) -> Result<(), Errno> {
         let supported_flags =
             AtFlags::AT_EACCESS | AtFlags::AT_SYMLINK_NOFOLLOW | AtFlags::AT_EMPTY_PATH;
-        // TODO: `AT_SYMLINK_NOFOLLOW` is accepted for Linux compatibility, but LiteBox file
-        // status lookups do not currently follow symlinks in any backend.
         if flags.intersects(supported_flags.complement()) {
             return Err(Errno::EINVAL);
         }
 
         Self::validate_access_mode(&mode)?;
         let caller = self.access_user(&flags);
-        let get_cwd = || self.fs.borrow().cwd.read().clone();
+        let follow_symlink = !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW);
+        let get_cwd = || self.cwd_prefix();
         let fs_path = FsPath::new(dirfd, pathname, get_cwd)?;
         match fs_path {
-            FsPath::Absolute { path } => self.do_access(path, mode, caller),
+            FsPath::Absolute { path } => self.do_access(&path, mode, caller, follow_symlink),
             FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => {
                 let cwd = get_cwd();
-                self.do_access(cwd, mode, caller)
+                self.do_access(&cwd, mode, caller, follow_symlink)
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                let stat: FileStat = descriptor_stat(fd as usize, self)?;
+                let stat: FileStat = self.with_typed_fd(fd, |fd| self.do_stat(fd))?;
                 let owner = AccessUserInfo {
                     user: stat.st_uid,
                     group: stat.st_gid,
@@ -1205,26 +1401,15 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     /// Read the target of a symbolic link
     ///
     /// The caller must pass an absolute path.
-    ///
-    /// Note that this function only handles the following cases that we hardcoded:
-    /// - `/proc/self/fd/<fd>`
     fn do_readlink(&self, fullpath: &str) -> Result<String, Errno> {
-        if let Some(stripped) = fullpath.strip_prefix("/proc/self/fd/") {
-            let fd = stripped.parse::<u32>().map_err(|_| Errno::EINVAL)?;
-            match fd {
-                0 => return Ok("/dev/stdin".to_string()),
-                1 => return Ok("/dev/stdout".to_string()),
-                2 => return Ok("/dev/stderr".to_string()),
-                _ => unimplemented!(),
-            }
-        }
-
-        // TODO: we do not support symbolic links other than stdio yet.
-        Err(Errno::ENOENT)
+        let files = self.files.borrow();
+        let fs = self.fs.borrow();
+        let context = fs.context.read();
+        Ok(files.fs.read_link(&context, fullpath)?)
     }
 
     /// Handle syscall `readlink`
-    pub fn sys_readlink(&self, pathname: impl path::Arg, buf: &mut [u8]) -> Result<usize, Errno> {
+    pub fn sys_readlink(&self, pathname: &str, buf: &mut [u8]) -> Result<usize, Errno> {
         self.sys_readlinkat(litebox_common_linux::AT_FDCWD, pathname, buf)
     }
 
@@ -1232,11 +1417,11 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     pub fn sys_readlinkat(
         &self,
         dirfd: i32,
-        pathname: impl path::Arg,
+        pathname: &str,
         buf: &mut [u8],
     ) -> Result<usize, Errno> {
         let pathname = self.resolve_path_at(dirfd, pathname)?;
-        let path = self.do_readlink(pathname.to_str().map_err(|_| Errno::EINVAL)?)?;
+        let path = self.do_readlink(&pathname)?;
         let bytes = path.as_bytes();
         let min_len = core::cmp::min(buf.len(), bytes.len());
         buf[..min_len].copy_from_slice(&bytes[..min_len]);
@@ -1244,34 +1429,56 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     }
 }
 
-fn descriptor_stat<Platform: ShimPlatform, FS: ShimFS, T>(
-    raw_fd: usize,
-    task: &Task<Platform, FS>,
-) -> Result<T, Errno>
-where
-    T: From<litebox::fs::FileStatus> + From<FileStat>,
-{
-    // TODO: give correct values for the synthesized branches.
-    let synthetic = |mode_bits: u32, blksize: usize| FileStat {
-        st_dev: 0,
-        st_ino: 0,
-        st_nlink: 1,
-        st_mode: mode_bits.trunc(),
-        st_uid: 0,
-        st_gid: 0,
-        st_rdev: 0,
-        st_size: 0,
-        st_blksize: blksize,
-        st_blocks: 0,
-        ..Default::default()
-    };
-    let socket_mode = litebox_common_linux::InodeType::Socket as u32
-        | (Mode::RWXU | Mode::RWXG | Mode::RWXO).bits();
-    let rw_user_mode = (Mode::RUSR | Mode::WUSR).bits();
-    let files = task.files.borrow();
-    files
-        .run_on_raw_fd(
-            raw_fd,
+pub(crate) fn get_file_descriptor_flags<Platform: ShimPlatform>(
+    fd: &AnyTypedFd<Platform>,
+    global: &GlobalState<Platform>,
+) -> FileDescriptorFlags {
+    // Currently, only one such flag is defined: FD_CLOEXEC, the close-on-exec flag.
+    // See https://www.man7.org/linux/man-pages/man2/F_GETFD.2const.html
+    on_any_fd!(fd, |fd| global
+        .litebox
+        .descriptor_table()
+        .with_metadata(fd, |flags: &FileDescriptorFlags| *flags)
+        .unwrap_or(FileDescriptorFlags::empty()))
+}
+
+fn set_file_descriptor_flags<Platform: ShimPlatform>(
+    fd: &AnyTypedFd<Platform>,
+    global: &GlobalState<Platform>,
+    flags: FileDescriptorFlags,
+) {
+    on_any_fd!(fd, |fd| {
+        let _old = global
+            .litebox
+            .descriptor_table_mut()
+            .set_fd_metadata(fd, flags);
+    });
+}
+
+impl<Platform: ShimPlatform> Task<Platform> {
+    pub(crate) fn do_stat<T>(&self, fd: &AnyTypedFd<Platform>) -> Result<T, Errno>
+    where
+        T: From<litebox::fs::FileStatus> + From<FileStat>,
+    {
+        // TODO: give correct values for the synthesized branches.
+        let synthetic = |mode_bits: u32, blksize: usize| FileStat {
+            st_dev: 0,
+            st_ino: 0,
+            st_nlink: 1,
+            st_mode: mode_bits.trunc(),
+            st_uid: 0,
+            st_gid: 0,
+            st_rdev: 0,
+            st_size: 0,
+            st_blksize: blksize,
+            st_blocks: 0,
+            ..Default::default()
+        };
+        let socket_mode = litebox_common_linux::InodeType::Socket as u32
+            | (Mode::RWXU | Mode::RWXG | Mode::RWXO).bits();
+        let rw_user_mode = (Mode::RUSR | Mode::WUSR).bits();
+        let files = self.files.borrow();
+        fd.dispatch(
             |fd| {
                 files
                     .fs
@@ -1282,7 +1489,7 @@ where
             |_fd| Ok(T::from(synthetic(socket_mode, 4096))),
             |fd| {
                 Ok(T::from(synthetic(
-                    task.global.linux_pipe_mode_bits(fd)?,
+                    self.global.linux_pipe_mode_bits(fd)?,
                     4096,
                 )))
             },
@@ -1290,130 +1497,66 @@ where
             |_fd| Ok(T::from(synthetic(rw_user_mode, 0))),
             |_fd| Ok(T::from(synthetic(socket_mode, 4096))),
         )
-        .flatten()
-}
-
-pub(crate) fn get_file_descriptor_flags<Platform: ShimPlatform, FS: ShimFS>(
-    raw_fd: usize,
-    global: &GlobalState<Platform, FS>,
-    files: &FilesState<Platform, FS>,
-) -> Result<FileDescriptorFlags, Errno> {
-    // Currently, only one such flag is defined: FD_CLOEXEC, the close-on-exec flag.
-    // See https://www.man7.org/linux/man-pages/man2/F_GETFD.2const.html
-    fn get_flags<Platform: ShimPlatform, FS: ShimFS, S: FdEnabledSubsystem>(
-        global: &GlobalState<Platform, FS>,
-        fd: &TypedFd<S>,
-    ) -> FileDescriptorFlags {
-        global
-            .litebox
-            .descriptor_table()
-            .with_metadata(fd, |flags: &FileDescriptorFlags| *flags)
-            .unwrap_or(FileDescriptorFlags::empty())
-    }
-    files.run_on_raw_fd(
-        raw_fd,
-        |fd| get_flags(global, fd),
-        |fd| get_flags(global, fd),
-        |fd| get_flags(global, fd),
-        |fd| get_flags(global, fd),
-        |fd| get_flags(global, fd),
-        |fd| get_flags(global, fd),
-    )
-}
-
-fn set_file_descriptor_flags<Platform: ShimPlatform, FS: ShimFS>(
-    raw_fd: usize,
-    global: &GlobalState<Platform, FS>,
-    files: &FilesState<Platform, FS>,
-    flags: FileDescriptorFlags,
-) -> Result<(), Errno> {
-    fn set_flags<Platform: ShimPlatform, FS: ShimFS, S: FdEnabledSubsystem>(
-        global: &GlobalState<Platform, FS>,
-        fd: &TypedFd<S>,
-        flags: FileDescriptorFlags,
-    ) {
-        let _old = global
-            .litebox
-            .descriptor_table_mut()
-            .set_fd_metadata(fd, flags);
     }
 
-    files.run_on_raw_fd(
-        raw_fd,
-        |fd| set_flags(global, fd, flags),
-        |fd| set_flags(global, fd, flags),
-        |fd| set_flags(global, fd, flags),
-        |fd| set_flags(global, fd, flags),
-        |fd| set_flags(global, fd, flags),
-        |fd| set_flags(global, fd, flags),
-    )?;
-    Ok(())
-}
-
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     /// Get the file status of `pathname`.
     ///
     /// The `pathname` must be absolute.
-    fn do_stat<T: From<litebox::fs::FileStatus>>(
+    fn do_path_stat<T: From<litebox::fs::FileStatus>>(
         &self,
-        pathname: impl path::Arg,
+        pathname: &str,
         follow_symlink: bool,
     ) -> Result<T, Errno> {
-        let normalized_path = pathname.normalized()?;
-        let path = if follow_symlink {
-            self.do_readlink(normalized_path.as_str())
-                .unwrap_or(normalized_path)
-        } else {
-            normalized_path
+        let status = {
+            let files = self.files.borrow();
+            let fs = self.fs.borrow();
+            let context = fs.context.read();
+            files.fs.file_status(&context, pathname, follow_symlink)?
         };
-        let status = self.files.borrow().fs.file_status(path)?;
         Ok(T::from(status))
     }
 
     /// Handle syscall `stat`
-    pub fn sys_stat(&self, pathname: impl path::Arg) -> Result<FileStat, Errno> {
+    pub fn sys_stat(&self, pathname: &str) -> Result<FileStat, Errno> {
         let pathname = self.resolve_path(pathname)?;
-        self.do_stat(pathname, true)
+        self.do_path_stat(&pathname, true)
     }
 
     /// Handle syscall `lstat`
     ///
     /// `lstat` is identical to `stat`, except that if `pathname` is a symbolic link,
     /// then it returns information about the link itself, not the file that the link refers to.
-    /// TODO: we do not support symbolic links yet.
-    pub fn sys_lstat(&self, pathname: impl path::Arg) -> Result<FileStat, Errno> {
+    pub fn sys_lstat(&self, pathname: &str) -> Result<FileStat, Errno> {
         let pathname = self.resolve_path(pathname)?;
-        self.do_stat(pathname, false)
+        self.do_path_stat(&pathname, false)
     }
 
     /// Handle syscall `fstat`
     pub fn sys_fstat(&self, fd: i32) -> Result<FileStat, Errno> {
-        let Ok(raw_fd) = u32::try_from(fd).and_then(usize::try_from) else {
-            return Err(Errno::EBADF);
-        };
-        descriptor_stat(raw_fd, self)
+        self.with_typed_fd(fd, |fd| self.do_stat(fd))
     }
 
-    fn do_fstatat<T>(
-        &self,
-        dirfd: i32,
-        pathname: impl path::Arg,
-        flags: AtFlags,
-    ) -> Result<T, Errno>
+    fn do_fstatat<T>(&self, dirfd: i32, pathname: &str, flags: AtFlags) -> Result<T, Errno>
     where
         T: From<litebox::fs::FileStatus> + From<FileStat>,
     {
-        let get_cwd = || self.fs.borrow().cwd.read().clone();
+        let get_cwd = || self.cwd_prefix();
         let fs_path = FsPath::new(dirfd, pathname, get_cwd)?;
         match fs_path {
             FsPath::Absolute { path } => {
-                self.do_stat(path, !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW))
+                self.do_path_stat(&path, !flags.contains(AtFlags::AT_SYMLINK_NOFOLLOW))
             }
             FsPath::Cwd if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                Ok(T::from(self.files.borrow().fs.file_status(get_cwd())?))
+                // Take the cwd before locking the context: this lock is not recursive, so a
+                // waiting writer would deadlock a nested read.
+                let cwd = get_cwd();
+                let files = self.files.borrow();
+                let fs = self.fs.borrow();
+                let context = fs.context.read();
+                Ok(T::from(files.fs.file_status(&context, &cwd, true)?))
             }
             FsPath::Fd(fd) if flags.contains(AtFlags::AT_EMPTY_PATH) => {
-                descriptor_stat(fd as usize, self)
+                self.with_typed_fd(fd, |fd| self.do_stat(fd))
             }
             FsPath::Cwd | FsPath::Fd(_) => Err(Errno::ENOENT),
             FsPath::FdRelative { .. } => {
@@ -1427,10 +1570,10 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     pub(crate) fn sys_newfstatat(
         &self,
         dirfd: i32,
-        pathname: impl path::Arg,
+        pathname: &str,
         flags: AtFlags,
     ) -> Result<FileStat, Errno> {
-        let current_support_flags = AtFlags::AT_EMPTY_PATH;
+        let current_support_flags = AtFlags::AT_EMPTY_PATH | AtFlags::AT_SYMLINK_NOFOLLOW;
         if flags.intersects(current_support_flags.complement()) {
             log_unsupported!("unsupported flags: {flags:?}");
             return Err(Errno::EINVAL);
@@ -1443,7 +1586,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     pub(crate) fn sys_statx(
         &self,
         dirfd: i32,
-        pathname: impl path::Arg,
+        pathname: &str,
         flags: AtFlags,
         mask: StatxMask,
     ) -> Result<Statx, Errno> {
@@ -1474,15 +1617,13 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     }
 
     pub(crate) fn sys_fcntl(&self, fd: i32, arg: FcntlArg) -> Result<u32, Errno> {
-        let Ok(desc) = u32::try_from(fd).and_then(usize::try_from) else {
-            return Err(Errno::EBADF);
-        };
-
         let files = self.files.borrow();
+        let fd = files.typed_fd(fd)?;
         match arg {
-            FcntlArg::GETFD => Ok(get_file_descriptor_flags(desc, &self.global, &files)?.bits()),
+            FcntlArg::GETFD => Ok(get_file_descriptor_flags(&fd, &self.global).bits()),
             FcntlArg::SETFD(flags) => {
-                set_file_descriptor_flags(desc, &self.global, &files, flags).map(|()| 0)
+                set_file_descriptor_flags(&fd, &self.global, flags);
+                Ok(0)
             }
             FcntlArg::GETFL => {
                 macro_rules! getfl_from_metadata {
@@ -1509,17 +1650,15 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                         handle.with_entry(|file| Ok(file.get_status()))
                     }};
                 }
-                Ok(files
-                    .run_on_raw_fd(
-                        desc,
+                Ok(fd
+                    .dispatch(
                         |fd| getfl_from_metadata!(fd, crate::StdioStatusFlags),
                         |fd| getfl_from_metadata!(fd, crate::syscalls::net::SocketOFlags),
                         |fd| self.global.linux_pipe_status_flags(fd),
                         |fd| getfl_from_handle!(fd),
                         |fd| getfl_from_handle!(fd),
                         |fd| getfl_from_handle!(fd),
-                    )
-                    .flatten()?
+                    )?
                     .bits())
             }
             FcntlArg::SETFL(flags) => {
@@ -1571,8 +1710,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                             })
                     };
                 }
-                files.run_on_raw_fd(
-                    desc,
+                fd.dispatch(
                     |fd| {
                         setfl_in_metadata!(
                             fd,
@@ -1600,64 +1738,55 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                         toggle_flags!(fd);
                         Ok(())
                     },
-                )??;
+                )?;
                 Ok(0)
             }
             FcntlArg::GETLK(lock) => {
-                self.files
-                    .borrow()
-                    .run_on_raw_fd(
-                        desc,
-                        |_fd| {
-                            let mut flock =
-                                lock.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
-                            let lock_type = litebox_common_linux::FlockType::try_from(flock.type_)
-                                .map_err(|_| Errno::EINVAL)?;
-                            if let litebox_common_linux::FlockType::Unlock = lock_type {
-                                return Err(Errno::EINVAL);
-                            }
+                fd.dispatch(
+                    |_fd| {
+                        let mut flock = lock.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
+                        let lock_type = litebox_common_linux::FlockType::try_from(flock.type_)
+                            .map_err(|_| Errno::EINVAL)?;
+                        if let litebox_common_linux::FlockType::Unlock = lock_type {
+                            return Err(Errno::EINVAL);
+                        }
 
-                            // Note LiteBox does not support multiple processes yet, and one process
-                            // can always acquire the lock it owns, so return `Unlock` unconditionally.
-                            flock.type_ = litebox_common_linux::FlockType::Unlock as i16;
-                            lock.write_at_offset::<Platform>(0, flock)
-                                .ok_or(Errno::EFAULT)?;
-                            Ok(0)
-                        },
-                        |_fd| todo!("net"),
-                        |_fd| todo!("pipes"),
-                        |_fd| Err(Errno::EBADF),
-                        |_fd| Err(Errno::EBADF),
-                        |_fd| Err(Errno::EBADF),
-                    )
-                    .flatten()
+                        // Note LiteBox does not support multiple processes yet, and one process
+                        // can always acquire the lock it owns, so return `Unlock` unconditionally.
+                        flock.type_ = litebox_common_linux::FlockType::Unlock as i16;
+                        lock.write_at_offset::<Platform>(0, flock)
+                            .ok_or(Errno::EFAULT)?;
+                        Ok(0)
+                    },
+                    |_fd| todo!("net"),
+                    |_fd| todo!("pipes"),
+                    |_fd| Err(Errno::EBADF),
+                    |_fd| Err(Errno::EBADF),
+                    |_fd| Err(Errno::EBADF),
+                )
             }
             FcntlArg::SETLK(lock) | FcntlArg::SETLKW(lock) => {
-                self.files
-                    .borrow()
-                    .run_on_raw_fd(
-                        desc,
-                        |_fd| {
-                            let flock = lock.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
-                            let _ = litebox_common_linux::FlockType::try_from(flock.type_)
-                                .map_err(|_| Errno::EINVAL)?;
+                fd.dispatch(
+                    |_fd| {
+                        let flock = lock.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
+                        let _ = litebox_common_linux::FlockType::try_from(flock.type_)
+                            .map_err(|_| Errno::EINVAL)?;
 
-                            // Note LiteBox does not support multiple processes yet, and one process
-                            // can always acquire the lock it owns, so we don't need to maintain anything.
-                            Ok(0)
-                        },
-                        |_fd| todo!("net"),
-                        |_fd| todo!("pipes"),
-                        |_fd| Err(Errno::EBADF),
-                        |_fd| Err(Errno::EBADF),
-                        |_fd| Err(Errno::EBADF),
-                    )
-                    .flatten()
+                        // Note LiteBox does not support multiple processes yet, and one process
+                        // can always acquire the lock it owns, so we don't need to maintain anything.
+                        Ok(0)
+                    },
+                    |_fd| todo!("net"),
+                    |_fd| todo!("pipes"),
+                    |_fd| Err(Errno::EBADF),
+                    |_fd| Err(Errno::EBADF),
+                    |_fd| Err(Errno::EBADF),
+                )
             }
             FcntlArg::DUPFD { cloexec, min_fd } => {
                 let new_file = self
                     .do_dup_inner(
-                        desc,
+                        &fd,
                         if cloexec {
                             OFlags::CLOEXEC
                         } else {
@@ -1678,7 +1807,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
     /// Handle syscall `getcwd`
     pub fn sys_getcwd(&self, buf: &mut [u8]) -> Result<usize, Errno> {
-        let cwd = self.fs.borrow().cwd.read().clone();
+        let cwd = self.fs.borrow().context.read().cwd().to_string();
         // need to account for the null terminator
         if cwd.len() >= buf.len() {
             return Err(Errno::ERANGE);
@@ -1693,45 +1822,50 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     }
 
     /// Handle syscall `chdir`
-    pub fn sys_chdir(&self, pathname: impl path::Arg) -> Result<(), Errno> {
+    pub fn sys_chdir(&self, pathname: &str) -> Result<(), Errno> {
         use litebox::fs::FileType;
         use litebox::fs::errors::{FileStatusError, PathError};
-        use litebox::path::Arg as _;
 
-        // Resolve relative paths against CWD, then normalize (handle `.` / `..`).
-        let resolved = self.resolve_path(pathname)?;
-        let abs_path = resolved.normalized().map_err(|_| Errno::EINVAL)?;
+        let fs = self.fs.borrow();
+        if pathname.is_empty() {
+            return Err(Errno::ENOENT);
+        }
+
+        // Resolve relative paths against the CWD, following symlinks and `.` / `..`.
+        let target = {
+            let files = self.files.borrow();
+            let context = fs.context.read();
+            files.fs.resolve_following_symlinks(&context, pathname)?
+        };
 
         // Verify the path exists and is a directory.
-        match self.files.borrow().fs.file_status(abs_path.as_str()) {
-            Ok(status) => {
-                if status.file_type != FileType::Directory {
-                    return Err(Errno::ENOTDIR);
+        {
+            let files = self.files.borrow();
+            let context = fs.context.read();
+            match files.fs.file_status(&context, &target.to_string(), true) {
+                Ok(status) => {
+                    if status.file_type != FileType::Directory {
+                        return Err(Errno::ENOTDIR);
+                    }
+                }
+                Err(FileStatusError::PathError(PathError::NoSuchFileOrDirectory)) => {
+                    return Err(Errno::ENOENT);
+                }
+                Err(FileStatusError::PathError(_)) => {
+                    return Err(Errno::EACCES);
+                }
+                Err(_) => {
+                    return Err(Errno::ENOENT);
                 }
             }
-            Err(FileStatusError::PathError(PathError::NoSuchFileOrDirectory)) => {
-                return Err(Errno::ENOENT);
-            }
-            Err(FileStatusError::PathError(_)) => {
-                return Err(Errno::EACCES);
-            }
-            Err(_) => {
-                return Err(Errno::ENOENT);
-            }
         }
 
-        // Ensure the CWD ends with '/'.
-        let mut new_cwd = abs_path;
-        if !new_cwd.ends_with('/') {
-            new_cwd.push('/');
-        }
-
-        *self.fs.borrow().cwd.write() = new_cwd;
+        fs.context.write().set_cwd(target);
         Ok(())
     }
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `pipe2`
     pub fn sys_pipe2(&self, flags: OFlags) -> Result<(u32, u32), Errno> {
         let super::pipe::LinuxPipeEnds { reader, writer } = self.global.create_linux_pipe(flags)?;
@@ -1777,11 +1911,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         drop(dt);
         let files = self.files.borrow();
         let raw_fd = files.insert_raw_fd(typed).map_err(|typed| {
-            self.global
-                .litebox
-                .descriptor_table_mut()
-                .remove(&typed)
-                .unwrap();
+            self.remove_and_drop_descriptor(&typed);
             Errno::EMFILE
         })?;
         Ok(raw_fd.try_into().unwrap())
@@ -1824,7 +1954,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
     }
 
-    fn is_stdio(&self, fs: &FS, fd: &TypedFd<FS>) -> Result<bool, Errno> {
+    fn is_stdio(&self, fs: &LinuxFS<Platform>, fd: &FileFd<Platform>) -> Result<bool, Errno> {
         match fs.fd_file_status(fd) {
             Ok(status) => {
                 // See https://www.kernel.org/doc/Documentation/admin-guide/devices.txt
@@ -1839,163 +1969,112 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
     /// Handle syscall `ioctl`
     pub fn sys_ioctl(&self, fd: i32, arg: IoctlArg) -> Result<u32, Errno> {
-        let Ok(desc) = u32::try_from(fd).and_then(usize::try_from) else {
-            return Err(Errno::EBADF);
-        };
-
         let files = self.files.borrow();
         match arg {
             IoctlArg::FIONBIO(arg) => {
                 let val = arg.read_at_offset::<Platform>(0).ok_or(Errno::EFAULT)?;
-                self.files
-                    .borrow()
-                    .run_on_raw_fd(
-                        desc,
-                        |_file_fd| {
-                            // TODO: stdio NONBLOCK?
-                            #[cfg(debug_assertions)]
-                            litebox_util_log::debug!("set non-blocking on raw fd unimplemented");
-                            Ok(())
-                        },
-                        |socket_fd| {
-                            if let Err(e) = self
-                                .global
-                                .litebox
-                                .descriptor_table_mut()
-                                .with_metadata_mut(
-                                    socket_fd,
-                                    |crate::syscalls::net::SocketOFlags(flags)| {
-                                        flags.set(OFlags::NONBLOCK, val != 0);
-                                    },
-                                )
-                            {
-                                match e {
-                                    MetadataError::ClosedFd => return Err(Errno::EBADF),
-                                    MetadataError::NoSuchMetadata => unreachable!(),
-                                }
-                            }
-                            Ok(())
-                        },
-                        |fd| {
-                            self.global
-                                .pipes
-                                .update_flags(fd, litebox::pipes::Flags::NON_BLOCKING, val != 0)
-                                .map_err(Errno::from)
-                        },
-                        |fd| {
-                            let handle = self
-                                .global
-                                .litebox
-                                .descriptor_table()
-                                .entry_handle(fd)
-                                .ok_or(Errno::EBADF)?;
-                            handle.with_entry(|file| {
-                                file.set_status(OFlags::NONBLOCK, val != 0);
-                            });
-                            Ok(())
-                        },
-                        |fd| {
-                            let handle = self
-                                .global
-                                .litebox
-                                .descriptor_table()
-                                .entry_handle(fd)
-                                .ok_or(Errno::EBADF)?;
-                            handle.with_entry(|file| {
-                                file.set_status(OFlags::NONBLOCK, val != 0);
-                            });
-                            Ok(())
-                        },
-                        |fd| {
-                            let handle = self
-                                .global
-                                .litebox
-                                .descriptor_table()
-                                .entry_handle(fd)
-                                .ok_or(Errno::EBADF)?;
-                            handle.with_entry(|file| {
-                                file.set_status(OFlags::NONBLOCK, val != 0);
-                            });
-                            Ok(())
-                        },
-                    )
-                    .flatten()?;
-                Ok(0)
-            }
-            IoctlArg::FIOCLEX => files.run_on_raw_fd(
-                desc,
-                |fd| {
-                    let _old = self
-                        .global
-                        .litebox
-                        .descriptor_table_mut()
-                        .set_fd_metadata(fd, FileDescriptorFlags::FD_CLOEXEC);
-                    Ok(0)
-                },
-                |_fd| todo!("net"),
-                |_fd| todo!("pipes"),
-                |fd| {
-                    let _old = self
-                        .global
-                        .litebox
-                        .descriptor_table_mut()
-                        .set_fd_metadata(fd, FileDescriptorFlags::FD_CLOEXEC);
-                    Ok(0)
-                },
-                |fd| {
-                    let _old = self
-                        .global
-                        .litebox
-                        .descriptor_table_mut()
-                        .set_fd_metadata(fd, FileDescriptorFlags::FD_CLOEXEC);
-                    Ok(0)
-                },
-                |fd| {
-                    let _old = self
-                        .global
-                        .litebox
-                        .descriptor_table_mut()
-                        .set_fd_metadata(fd, FileDescriptorFlags::FD_CLOEXEC);
-                    Ok(0)
-                },
-            )?,
-            IoctlArg::TCGETS(..)
-            | IoctlArg::TCSETS(..)
-            | IoctlArg::TIOCGPTN(..)
-            | IoctlArg::TIOCGWINSZ(..) => files.run_on_raw_fd(
-                desc,
-                |fd| {
-                    if self.is_stdio(&files.fs, fd)? {
-                        let stream = self
+                let fd = files.typed_fd(fd)?;
+                macro_rules! set_nonblock_on_entry {
+                    ($fd:ident) => {{
+                        let handle = self
                             .global
                             .litebox
                             .descriptor_table()
-                            .with_metadata(fd, |stream: &StdioStream| *stream)
-                            .map_err(|_| {
-                                // TODO: Handle missing `StdioStream` metadata (could happen if
-                                // `/dev/stdin`, `/dev/stdout`, or `/dev/stderr` was reopened).
-                                // XXX(jayb): likely we might want to have some backend-specific
-                                // metadata layer in our file system?
-                                litebox_util_log::error!(
-                                    "standard stream is missing StdioStream metadata"
-                                );
-                                Errno::ENOTTY
-                            })?;
-                        if self.global.platform.is_a_tty(stream) {
-                            self.stdio_ioctl(&arg)
-                        } else {
-                            Err(Errno::ENOTTY)
+                            .entry_handle($fd)
+                            .ok_or(Errno::EBADF)?;
+                        handle.with_entry(|file| {
+                            file.set_status(OFlags::NONBLOCK, val != 0);
+                        });
+                        Ok(())
+                    }};
+                }
+                fd.dispatch(
+                    |_file_fd| {
+                        // TODO: stdio NONBLOCK?
+                        #[cfg(debug_assertions)]
+                        litebox_util_log::debug!("set non-blocking on raw fd unimplemented");
+                        Ok(())
+                    },
+                    |socket_fd| {
+                        if let Err(e) = self
+                            .global
+                            .litebox
+                            .descriptor_table_mut()
+                            .with_metadata_mut(
+                                socket_fd,
+                                |crate::syscalls::net::SocketOFlags(flags)| {
+                                    flags.set(OFlags::NONBLOCK, val != 0);
+                                },
+                            )
+                        {
+                            match e {
+                                MetadataError::ClosedFd => return Err(Errno::EBADF),
+                                MetadataError::NoSuchMetadata => unreachable!(),
+                            }
                         }
-                    } else {
-                        Err(Errno::ENOTTY)
-                    }
-                },
-                |_fd| Err(Errno::ENOTTY),
-                |_fd| Err(Errno::ENOTTY),
-                |_fd| Err(Errno::ENOTTY),
-                |_fd| Err(Errno::ENOTTY),
-                |_fd| Err(Errno::ENOTTY),
-            )?,
+                        Ok(())
+                    },
+                    |fd| {
+                        self.global
+                            .pipes
+                            .update_flags(fd, litebox::pipes::Flags::NON_BLOCKING, val != 0)
+                            .map_err(Errno::from)
+                    },
+                    |fd| set_nonblock_on_entry!(fd),
+                    |fd| set_nonblock_on_entry!(fd),
+                    |fd| set_nonblock_on_entry!(fd),
+                )?;
+                Ok(0)
+            }
+            IoctlArg::FIOCLEX => {
+                let fd = files.typed_fd(fd)?;
+                macro_rules! set_cloexec {
+                    ($fd:ident) => {{
+                        let _old = self
+                            .global
+                            .litebox
+                            .descriptor_table_mut()
+                            .set_fd_metadata($fd, FileDescriptorFlags::FD_CLOEXEC);
+                        Ok(0)
+                    }};
+                }
+                fd.dispatch(
+                    |fd| set_cloexec!(fd),
+                    |_fd| todo!("net"),
+                    |_fd| todo!("pipes"),
+                    |fd| set_cloexec!(fd),
+                    |fd| set_cloexec!(fd),
+                    |fd| set_cloexec!(fd),
+                )
+            }
+            IoctlArg::TCGETS(..)
+            | IoctlArg::TCSETS(..)
+            | IoctlArg::TIOCGPTN(..)
+            | IoctlArg::TIOCGWINSZ(..) => {
+                let fd = files.typed_fd(fd)?;
+                let fd = fd.fs_only(Errno::ENOTTY)?;
+                if !self.is_stdio(&files.fs, fd)? {
+                    return Err(Errno::ENOTTY);
+                }
+                let stream = self
+                    .global
+                    .litebox
+                    .descriptor_table()
+                    .with_metadata(fd, |stream: &StdioStream| *stream)
+                    .map_err(|_| {
+                        // TODO: Handle missing `StdioStream` metadata (could happen if
+                        // `/dev/stdin`, `/dev/stdout`, or `/dev/stderr` was reopened).
+                        // XXX(jayb): likely we might want to have some backend-specific
+                        // metadata layer in our file system?
+                        litebox_util_log::error!("standard stream is missing StdioStream metadata");
+                        Errno::ENOTTY
+                    })?;
+                if self.global.platform.is_a_tty(stream) {
+                    self.stdio_ioctl(&arg)
+                } else {
+                    Err(Errno::ENOTTY)
+                }
+            }
             _ => {
                 log_unsupported!("ioctl with arg {:?}", arg);
                 Err(Errno::EINVAL)
@@ -2011,7 +2090,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
         let epoll_file = super::epoll::EpollFile::new();
         let mut dt = self.global.litebox.descriptor_table_mut();
-        let typed = dt.insert::<super::epoll::EpollSubsystem<Platform, FS>>(epoll_file);
+        let typed = dt.insert::<super::epoll::EpollSubsystem<Platform>>(epoll_file);
         if flags.contains(EpollCreateFlags::EPOLL_CLOEXEC) {
             let old = dt.set_fd_metadata(&typed, FileDescriptorFlags::FD_CLOEXEC);
             assert!(old.is_none());
@@ -2019,11 +2098,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         drop(dt);
         let files = self.files.borrow();
         let raw_fd = files.insert_raw_fd(typed).map_err(|typed| {
-            self.global
-                .litebox
-                .descriptor_table_mut()
-                .remove(&typed)
-                .unwrap();
+            self.remove_and_drop_descriptor(&typed);
             Errno::EMFILE
         })?;
         Ok(raw_fd.try_into().unwrap())
@@ -2052,7 +2127,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         let epoll_fd = files
             .raw_descriptor_store
             .read()
-            .fd_from_raw_integer::<super::epoll::EpollSubsystem<Platform, FS>>(epfd as usize)
+            .fd_from_raw_integer::<super::epoll::EpollSubsystem<Platform>>(epfd as usize)
             .map_err(|_| Errno::EBADF)?;
         let file_descriptor = super::epoll::EpollDescriptor::try_from(&files, fd as usize)?;
 
@@ -2105,7 +2180,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 let Ok(fd) = files
                     .raw_descriptor_store
                     .read()
-                    .fd_from_raw_integer::<crate::syscalls::epoll::EpollSubsystem<Platform, FS>>(
+                    .fd_from_raw_integer::<crate::syscalls::epoll::EpollSubsystem<Platform>>(
                     raw_fd,
                 ) else {
                     return Err(Errno::EBADF);
@@ -2154,9 +2229,17 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             unimplemented!("no sigmask support yet");
         }
         let timeout = timeout.read::<Platform>()?;
+        if nfds
+            > self
+                .process()
+                .limits
+                .get_rlimit_cur(litebox_common_linux::RlimitResource::NOFILE)
+        {
+            return Err(Errno::EINVAL);
+        }
         let nfds_signed = isize::try_from(nfds).map_err(|_| Errno::EINVAL)?;
 
-        let mut set = super::epoll::PollSet::with_capacity(nfds);
+        let mut set = super::epoll::PollSet::with_capacity(nfds).ok_or(Errno::ENOMEM)?;
         for i in 0..nfds_signed {
             let fd = fds.read_at_offset::<Platform>(i).ok_or(Errno::EFAULT)?;
 
@@ -2216,7 +2299,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         // `self.files.borrow().file_descriptors.read().len()` before `file_descriptors` was
         // removed to clean up the table handling.
         let file_table_len = usize::MAX;
-        let mut set = super::epoll::PollSet::with_capacity(nfds as usize);
+        let mut set = super::epoll::PollSet::with_capacity(nfds as usize).ok_or(Errno::ENOMEM)?;
         for i in 0..nfds {
             let mut events = litebox::event::Events::empty();
             if readfds.as_ref().is_some_and(|set| set[i as usize]) {
@@ -2363,33 +2446,33 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         Ok(count)
     }
 
-    fn do_dup(&self, file: usize, flags: OFlags) -> Result<usize, DupFdError> {
+    fn do_dup(&self, file: &AnyTypedFd<Platform>, flags: OFlags) -> Result<usize, DupFdError> {
         self.do_dup_inner(file, flags, DupFdRequest::LowestAvailable)
     }
 
     fn do_dup_inner(
         &self,
-        file: usize,
+        file: &AnyTypedFd<Platform>,
         flags: OFlags,
         target: DupFdRequest,
     ) -> Result<usize, DupFdError> {
-        fn dup<Platform: ShimPlatform, FS: ShimFS, S: FdEnabledSubsystem>(
-            task: &Task<Platform, FS>,
-            files: &FilesState<Platform, FS>,
+        fn dup<Platform: ShimPlatform, S: FdEnabledSubsystem>(
+            task: &Task<Platform>,
+            files: &FilesState<Platform>,
             fd: &TypedFd<S>,
             close_on_exec: bool,
             target: DupFdRequest,
+            close_typed_fd: impl FnOnce(TypedFd<S>),
         ) -> Result<usize, DupFdError> {
-            let max_fd = task
-                .process()
-                .limits
-                .get_rlimit_cur(litebox_common_linux::RlimitResource::NOFILE);
+            let max_fd = files.max_fd.load(Ordering::Relaxed);
             match target {
-                DupFdRequest::Exact(target) if target >= max_fd => {
+                DupFdRequest::Exact(target) | DupFdRequest::LowestAtOrAbove(target)
+                    if target >= max_fd =>
+                {
                     return Err(DupFdError::TargetFdExceedsLimit);
                 }
-                DupFdRequest::LowestAtOrAbove(min_fd) if min_fd >= max_fd => {
-                    return Err(DupFdError::TargetFdExceedsLimit);
+                DupFdRequest::LowestAvailable if max_fd == 0 => {
+                    return Err(DupFdError::TooManyFiles);
                 }
                 _ => {}
             }
@@ -2408,43 +2491,63 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                     target
                 }
                 DupFdRequest::LowestAvailable => {
-                    let rds = &mut *files.raw_descriptor_store.write();
-                    rds.fd_into_raw_integer(fd)
+                    match files.insert_raw_fd_at_or_above(fd, 0, max_fd) {
+                        Ok(fd) => fd,
+                        Err(fd) => {
+                            close_typed_fd(fd);
+                            return Err(DupFdError::TooManyFiles);
+                        }
+                    }
                 }
                 DupFdRequest::LowestAtOrAbove(min_fd) => {
-                    let rds = &mut *files.raw_descriptor_store.write();
-                    let mut raw_fd = min_fd;
-                    for occupied_raw_fd in rds.iter_alive().skip_while(|&fd| fd < min_fd) {
-                        if occupied_raw_fd != raw_fd {
-                            break;
+                    match files.insert_raw_fd_at_or_above(fd, min_fd, max_fd) {
+                        Ok(fd) => fd,
+                        Err(fd) => {
+                            close_typed_fd(fd);
+                            return Err(DupFdError::TooManyFiles);
                         }
-                        raw_fd += 1;
                     }
-                    let success = rds.fd_into_specific_raw_integer(fd, raw_fd);
-                    assert!(success);
-                    raw_fd
                 }
             };
-            if new_fd >= max_fd {
-                let _ = task.do_close(new_fd);
-                return Err(DupFdError::TooManyFiles);
-            }
             Ok(new_fd)
         }
 
         let close_on_exec = flags.contains(OFlags::CLOEXEC);
         let files = self.files.borrow();
-        files
-            .run_on_raw_fd(
-                file,
-                |fd| dup(self, &files, fd, close_on_exec, target),
-                |fd| dup(self, &files, fd, close_on_exec, target),
-                |fd| dup(self, &files, fd, close_on_exec, target),
-                |fd| dup(self, &files, fd, close_on_exec, target),
-                |fd| dup(self, &files, fd, close_on_exec, target),
-                |fd| dup(self, &files, fd, close_on_exec, target),
-            )
-            .map_err(|_| DupFdError::BadFd)?
+        file.dispatch(
+            |fd| {
+                dup(self, &files, fd, close_on_exec, target, |fd| {
+                    let _ = files.fs.close(&fd);
+                })
+            },
+            |fd| {
+                dup(self, &files, fd, close_on_exec, target, |fd| {
+                    let _ = self
+                        .global
+                        .close_socket(&self.wait_cx(), alloc::sync::Arc::new(fd));
+                })
+            },
+            |fd| {
+                dup(self, &files, fd, close_on_exec, target, |fd| {
+                    let _ = self.global.close_linux_pipe(&fd);
+                })
+            },
+            |fd| {
+                dup(self, &files, fd, close_on_exec, target, |fd| {
+                    self.remove_and_drop_descriptor(&fd);
+                })
+            },
+            |fd| {
+                dup(self, &files, fd, close_on_exec, target, |fd| {
+                    self.remove_and_drop_descriptor(&fd);
+                })
+            },
+            |fd| {
+                dup(self, &files, fd, close_on_exec, target, |fd| {
+                    self.remove_and_drop_descriptor(&fd);
+                })
+            },
+        )
     }
 
     /// Handle syscall `dup/dup2/dup3`
@@ -2458,9 +2561,8 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         newfd: Option<i32>,
         flags: Option<OFlags>,
     ) -> Result<u32, Errno> {
-        self.check_raw_fd_exists(oldfd)?;
+        let typed_oldfd = self.typed_fd(oldfd)?;
         let oldfd = u32::try_from(oldfd).map_err(|_| Errno::EBADF)?;
-        let oldfd_usize = usize::try_from(oldfd).or(Err(Errno::EBADF))?;
         if let Some(newfd) = newfd {
             // dup2/dup3
             let Ok(newfd) = u32::try_from(newfd) else {
@@ -2479,13 +2581,13 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             }
             let newfd_usize = usize::try_from(newfd).or(Err(Errno::EBADF))?;
             self.do_dup_inner(
-                oldfd_usize,
+                &typed_oldfd,
                 flags.unwrap_or(OFlags::empty()),
                 DupFdRequest::Exact(newfd_usize),
             )
         } else {
             // dup
-            self.do_dup(oldfd_usize, flags.unwrap_or(OFlags::empty()))
+            self.do_dup(&typed_oldfd, flags.unwrap_or(OFlags::empty()))
         }
         .map_err(|e| match e {
             DupFdError::BadFd | DupFdError::TargetFdExceedsLimit => Errno::EBADF,
@@ -2519,7 +2621,7 @@ struct Diroff(usize);
 const DIRENT_STRUCT_BYTES_WITHOUT_NAME: usize =
     core::mem::offset_of!(litebox_common_linux::LinuxDirent64, __name);
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     /// Handle syscall `getdents64`
     pub(crate) fn sys_getdirent64(
         &self,
@@ -2527,78 +2629,67 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         dirp: UserPtrMut<u8>,
         count: usize,
     ) -> Result<usize, Errno> {
-        let Ok(fd) = u32::try_from(fd).and_then(usize::try_from) else {
-            return Err(Errno::EBADF);
-        };
         let files = self.files.borrow();
-        files.run_on_raw_fd(
-            fd,
-            |file| {
-                let dir_off: Diroff = self
-                    .global
-                    .litebox
-                    .descriptor_table()
-                    .with_metadata(file, |off: &Diroff| *off)
-                    .unwrap_or_default();
-                let mut dir_off = dir_off.0;
-                let mut nbytes = 0;
+        let fd = files.typed_fd(fd)?;
+        let file = fd.fs_only(Errno::ENOTDIR)?;
 
-                let mut entries = files.fs.read_dir(file)?;
-                entries.sort_by(|a, b| a.name.cmp(&b.name));
+        let dir_off: Diroff = self
+            .global
+            .litebox
+            .descriptor_table()
+            .with_metadata(file, |off: &Diroff| *off)
+            .unwrap_or_default();
+        let mut dir_off = dir_off.0;
+        let mut nbytes = 0;
 
-                for entry in entries.iter().skip(dir_off) {
-                    // include null terminator and make it aligned
-                    let len = (DIRENT_STRUCT_BYTES_WITHOUT_NAME + entry.name.len() + 1)
-                        .next_multiple_of(align_of::<litebox_common_linux::LinuxDirent64>());
-                    if nbytes + len > count {
-                        // not enough space
-                        if nbytes == 0 {
-                            // not enough space for even a single entry
-                            return Err(Errno::EINVAL);
-                        }
-                        break;
-                    }
-                    let dirent64 = litebox_common_linux::LinuxDirent64 {
-                        ino: entry.ino_info.as_ref().map_or(0, |node_info| node_info.ino) as u64,
-                        off: dir_off as u64,
-                        len: len.trunc(),
-                        typ: litebox_common_linux::DirentType::from(entry.file_type.clone()) as u8,
-                        __name: [0; 0],
-                    };
-                    let hdr_ptr = UserPtrMut::from_usize(dirp.as_usize() + nbytes);
-                    hdr_ptr
-                        .write_at_offset::<Platform>(0, dirent64)
-                        .ok_or(Errno::EFAULT)?;
-                    let name_ptr = UserPtrMut::from_usize(
-                        hdr_ptr.as_usize() + DIRENT_STRUCT_BYTES_WITHOUT_NAME,
-                    );
-                    name_ptr
-                        .write_slice_at_offset::<Platform>(0, entry.name.as_bytes())
-                        .ok_or(Errno::EFAULT)?;
-                    // set the null terminator and padding
-                    let zeros_len = len - (DIRENT_STRUCT_BYTES_WITHOUT_NAME + entry.name.len());
-                    name_ptr
-                        .write_slice_at_offset::<Platform>(
-                            isize::try_from(entry.name.len()).unwrap(),
-                            &vec![0; zeros_len],
-                        )
-                        .ok_or(Errno::EFAULT)?;
-                    nbytes += len;
-                    dir_off += 1;
+        let mut entries = files.fs.read_dir(file)?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+
+        for entry in entries.iter().skip(dir_off) {
+            // include null terminator and make it aligned
+            let len = (DIRENT_STRUCT_BYTES_WITHOUT_NAME + entry.name.len() + 1)
+                .next_multiple_of(align_of::<litebox_common_linux::LinuxDirent64>());
+            if nbytes + len > count {
+                // not enough space
+                if nbytes == 0 {
+                    // not enough space for even a single entry
+                    return Err(Errno::EINVAL);
                 }
-                let _old = self
-                    .global
-                    .litebox
-                    .descriptor_table_mut()
-                    .set_fd_metadata(file, Diroff(dir_off));
-                Ok(nbytes)
-            },
-            |_fd| Err(Errno::ENOTDIR),
-            |_fd| Err(Errno::ENOTDIR),
-            |_fd| Err(Errno::ENOTDIR),
-            |_fd| Err(Errno::ENOTDIR),
-            |_fd| Err(Errno::ENOTDIR),
-        )?
+                break;
+            }
+            let dirent64 = litebox_common_linux::LinuxDirent64 {
+                ino: entry.ino_info.as_ref().map_or(0, |node_info| node_info.ino) as u64,
+                off: dir_off as u64,
+                len: len.trunc(),
+                typ: litebox_common_linux::DirentType::from(entry.file_type) as u8,
+                __name: [0; 0],
+            };
+            let hdr_ptr = UserPtrMut::from_usize(dirp.as_usize() + nbytes);
+            hdr_ptr
+                .write_at_offset::<Platform>(0, dirent64)
+                .ok_or(Errno::EFAULT)?;
+            let name_ptr =
+                UserPtrMut::from_usize(hdr_ptr.as_usize() + DIRENT_STRUCT_BYTES_WITHOUT_NAME);
+            name_ptr
+                .write_slice_at_offset::<Platform>(0, entry.name.as_bytes())
+                .ok_or(Errno::EFAULT)?;
+            // set the null terminator and padding
+            let zeros_len = len - (DIRENT_STRUCT_BYTES_WITHOUT_NAME + entry.name.len());
+            name_ptr
+                .write_slice_at_offset::<Platform>(
+                    isize::try_from(entry.name.len()).unwrap(),
+                    &vec![0; zeros_len],
+                )
+                .ok_or(Errno::EFAULT)?;
+            nbytes += len;
+            dir_off += 1;
+        }
+        let _old = self
+            .global
+            .litebox
+            .descriptor_table_mut()
+            .set_entry_metadata(file, Diroff(dir_off));
+        Ok(nbytes)
     }
 }
 
@@ -2607,7 +2698,7 @@ mod tests {
     use super::*;
     use alloc::string::String;
     use core::cell::Cell;
-    use litebox::fs::Mode;
+    use litebox::fs::{Mode, OFlags};
 
     extern crate std;
 
@@ -2760,16 +2851,14 @@ mod tests {
             panic!("get_cwd should not be called for absolute paths")
         })
         .unwrap();
-        assert!(matches!(fp, FsPath::Absolute { path } if path.to_str().unwrap() == "/usr/bin"));
+        assert!(matches!(fp, FsPath::Absolute { path } if path == "/usr/bin"));
 
         // Relative path resolves against CWD.
         let fp = FsPath::new(litebox_common_linux::AT_FDCWD, "foo/bar", || {
             String::from("/home/")
         })
         .unwrap();
-        assert!(
-            matches!(fp, FsPath::Absolute { path } if path.to_str().unwrap() == "/home/foo/bar")
-        );
+        assert!(matches!(fp, FsPath::Absolute { path } if path == "/home/foo/bar"));
 
         // Empty path at AT_FDCWD → Cwd variant.
         let fp = FsPath::new(litebox_common_linux::AT_FDCWD, "", || {
@@ -2811,13 +2900,14 @@ mod tests {
         task.sys_chdir("/test_chdir_dir").unwrap();
         let len = task.sys_getcwd(&mut buf).unwrap();
         let cwd = core::str::from_utf8(&buf[..len - 1]).unwrap();
-        assert_eq!(cwd, "/test_chdir_dir/");
+        assert_eq!(cwd, "/test_chdir_dir");
 
         // chdir to nonexistent path → ENOENT.
         assert_eq!(
             task.sys_chdir("/does_not_exist").unwrap_err(),
             Errno::ENOENT
         );
+        assert_eq!(task.sys_chdir("").unwrap_err(), Errno::ENOENT);
 
         // chdir to a regular file → ENOTDIR.
         let fd = task
@@ -2859,13 +2949,13 @@ mod tests {
         let mut buf = [0u8; 256];
         let len = task.sys_getcwd(&mut buf).unwrap();
         let cwd = core::str::from_utf8(&buf[..len - 1]).unwrap();
-        assert_eq!(cwd, "/rel_parent/rel_child/");
+        assert_eq!(cwd, "/rel_parent/rel_child");
 
-        // chdir("..") should normalize back to /rel_parent/.
+        // chdir("..") should normalize back to /rel_parent.
         task.sys_chdir("..").unwrap();
         let len = task.sys_getcwd(&mut buf).unwrap();
         let cwd = core::str::from_utf8(&buf[..len - 1]).unwrap();
-        assert_eq!(cwd, "/rel_parent/");
+        assert_eq!(cwd, "/rel_parent");
     }
 
     #[test]

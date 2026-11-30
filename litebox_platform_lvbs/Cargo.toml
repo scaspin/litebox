@@ -2,6 +2,9 @@
 name = "litebox_platform_lvbs"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
+repository = "https://github.com/microsoft/litebox"
+description = "A LiteBox platform for running LiteBox in Hyper-V VTL1 kernel mode"
 
 
 [dependencies]
@@ -10,6 +13,7 @@ litebox = { path = "../litebox/", version = "0.1.0" }
 litebox_common_linux = { path = "../litebox_common_linux/", version = "0.1.0" }
 litebox_common_lvbs = { path = "../litebox_common_lvbs/", version = "0.1.0" }
 litebox_util_log = { version = "0.1.0", path = "../litebox_util_log" }
+log = { version = "0.4", default-features = false }
 spin = { version = "0.10.0", default-features = false, features = [
   "spin_mutex",
   "once",
@@ -29,7 +33,7 @@ raw-cpuid = "11.6.0"
 rand_chacha = { version = "0.3.1", default-features = false }
 rand_core = { version = "0.6.4", default-features = false }
 zerocopy = { version = "0.8", default-features = false, features = ["derive"] }
-zeroize = { version = "1.8", default-features = false }
+zeroize = { version = "1.8", default-features = false, features = ["alloc"] }
 
 [target.'cfg(target_arch = "x86_64")'.dependencies]
 x86_64 = { version = "0.15.2", default-features = false, features = ["instructions"] }
@@ -44,6 +48,11 @@ devbox = []
 # Tighten the preemption timer quantum so runaway-TA preemption can be tested
 # without waiting out the production budget. Test builds only.
 preemption_test_quantum = []
+# Raise the number of concurrent vault entries (default 4). Additive: the
+# largest enabled wins. Capped to what fits in the boot gap (14 in debug builds).
+vault-slots-8 = []
+vault-slots-16 = []
+vault-slots-32 = []
 
 [lints]
 workspace = true

@@ -3,9 +3,10 @@
 
 use arrayvec::ArrayVec;
 use core::ops::Range;
-use litebox::mm::linux::{PageFaultError, PageRange, VmFlags, VmemPageFaultHandler};
+use litebox::mm::page::PageRange;
 use litebox::platform::page_mgmt;
 use litebox::utils::TruncateExt;
+use litebox_common_linux::vmem::{PageFaultError, VmFlags, VmemPageFaultHandler};
 use x86_64::{
     PhysAddr, VirtAddr,
     structures::{
@@ -18,6 +19,7 @@ use x86_64::{
                 CleanUp, FlagUpdateError, MapToError, PageTableFrameMapping, TranslateResult,
                 UnmapError as X64UnmapError,
             },
+            page_table::PageTableEntry,
         },
     },
 };
@@ -35,21 +37,19 @@ use crate::mm::{
 #[cfg(not(test))]
 const TLB_SINGLE_PAGE_FLUSH_CEILING: usize = 33;
 
-/// Bit position of the PML4 (level-4) index within a virtual address, for
-/// x86-64 4-level paging: 12 page-offset bits + 9 bits each for P1-P3.
-const PML4_SHIFT: u32 = 39;
-
-/// Mask for a 9-bit page-table index (512 entries per table).
-const PML4_INDEX_MASK: u64 = 0x1FF;
+const PAGE_SHIFT: usize = Size4KiB::SIZE.trailing_zeros() as usize;
+const PAGE_TABLE_LEVEL_BITS: usize = 9;
+const P2_SHIFT: usize = PAGE_SHIFT + PAGE_TABLE_LEVEL_BITS;
+const P3_SHIFT: usize = P2_SHIFT + PAGE_TABLE_LEVEL_BITS;
+const PML4_SHIFT: usize = P3_SHIFT + PAGE_TABLE_LEVEL_BITS;
+const PML4_INDEX_MASK: u64 = (1 << PAGE_TABLE_LEVEL_BITS) - 1;
 
 /// PML4 index of the first VTL1-kernel slot (`PA + KERNEL_OFFSET`).
 ///
 /// Only slots `>= KERNEL_PML4_START` are safe to share between page tables:
-/// their intermediate tables (P3/P2/P1) are fixed after boot, so sharing them
-/// is read-only. Lower slots (user, direct-map, vmap) get intermediate tables
-/// allocated and freed at runtime on whichever page table is active. Sharing
-/// those would let a task mutate the base's intermediate tables (and make
-/// frame ownership ambiguous at teardown), so each page table must own them.
+/// their intermediate tables are fixed after boot, though CPU startup unmaps
+/// stack-guard leaves. Lower slots (user, direct-map, vmap) allocate and free
+/// intermediate tables at runtime, so each page table must own them.
 ///
 /// `KERNEL_OFFSET` is `PML4_SLOT_SIZE` aligned, so this is an exact cutoff.
 pub(crate) const KERNEL_PML4_START: usize =
@@ -67,8 +67,8 @@ fn flush_tlb_range(start: Page<Size4KiB>, count: usize) {
         return;
     }
 
-    // If the current VP is the BSP, it might use MM operations **before** the hypercall page is set up.
-    // In that case, we fall back to local TLB flushes. This is safe because no AP enters VTL1 yet.
+    // Early BSP mappings need only local flushes. APs must initialize hypercalls
+    // and join the VTL1 VP mask before changing shared mappings.
     if !is_hvcall_ready() {
         if count <= TLB_SINGLE_PAGE_FLUSH_CEILING {
             let base = start.start_address().as_u64();
@@ -132,7 +132,7 @@ impl<M: MemoryProvider> FrameDeallocator<Size4KiB> for PageTableAllocator<M> {
 
 pub(crate) fn vmflags_to_pteflags(values: VmFlags) -> PageTableFlags {
     let mut flags = PageTableFlags::empty();
-    if values.intersects(VmFlags::VM_READ | VmFlags::VM_WRITE) {
+    if values.intersects(VmFlags::VM_ACCESS_FLAGS) {
         flags |= PageTableFlags::USER_ACCESSIBLE;
     }
     if values.contains(VmFlags::VM_WRITE) {
@@ -145,24 +145,36 @@ pub(crate) fn vmflags_to_pteflags(values: VmFlags) -> PageTableFlags {
 }
 
 impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
+    /// `range` must not be mapped. On error, nothing in `range` is left mapped.
     pub(crate) fn map_pages(
         &self,
         range: PageRange<ALIGN>,
         flags: VmFlags,
         populate_pages: bool,
-    ) -> UserMutPtr<u8> {
+    ) -> Result<UserMutPtr<u8>, page_mgmt::AllocationError> {
         if populate_pages {
             let flags = vmflags_to_pteflags(flags);
-            for page in range {
+            for page_addr in range {
                 let page =
-                    Page::<Size4KiB>::from_start_address(VirtAddr::new(page as u64)).unwrap();
-                unsafe {
+                    Page::<Size4KiB>::from_start_address(VirtAddr::new(page_addr as u64)).unwrap();
+                if let Err(err) = unsafe {
                     PageTableImpl::handle_page_fault(self, page, flags, PageFaultErrorCode::empty())
+                } {
+                    // Only `range.start..=page_addr` may have been touched (including any
+                    // page-table frames allocated by the failed fault); avoid walking the rest.
+                    let populated = PageRange::new(range.start(), page_addr + ALIGN).unwrap();
+                    // SAFETY: `range` was unmapped before this call and is not yet returned.
+                    let _ = unsafe { self.unmap_pages(populated, true, true, true) };
+                    return Err(match err {
+                        PageFaultError::AllocationFailed => page_mgmt::AllocationError::OutOfMemory,
+                        PageFaultError::HugePage | PageFaultError::AccessError(_) => {
+                            page_mgmt::AllocationError::AddressInUseByPlatform
+                        }
+                    });
                 }
-                .expect("Failed to handle page fault");
             }
         }
-        UserMutPtr::from_ptr(range.start as *mut u8)
+        Ok(UserMutPtr::from_ptr(range.start() as *mut u8))
     }
 
     /// Unmap a range of 4KiB pages from the page table.
@@ -192,9 +204,9 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         if range.is_empty() {
             return Ok(());
         }
-        let start = Page::<Size4KiB>::from_start_address(VirtAddr::new(range.start as _))
+        let start = Page::<Size4KiB>::from_start_address(VirtAddr::new(range.start() as _))
             .or(Err(page_mgmt::DeallocationError::Unaligned))?;
-        let end = Page::<Size4KiB>::from_start_address(VirtAddr::new(range.end as _))
+        let end = Page::<Size4KiB>::from_start_address(VirtAddr::new(range.end() as _))
             .or(Err(page_mgmt::DeallocationError::Unaligned))?;
         let mut allocator = PageTableAllocator::<M>::new();
 
@@ -291,42 +303,18 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         Ok(())
     }
 
-    /// Clean up task-owned intermediate page table frames (P1-P3) for a task
-    /// page table that is being destroyed.
-    ///
-    /// # Safety
-    ///
-    /// The caller must ensure that:
-    /// - All user data frames have been released before calling this function (e.g., using `PageManager::release_memory()`)
-    /// - The page table is no longer active (not loaded in CR3)
-    pub(crate) unsafe fn cleanup_page_table_frames(&self) {
-        let mut allocator = PageTableAllocator::<M>::new();
-        // Task-owned slots span the VA below the kernel region, i.e.,
-        // `0 ..= KERNEL_PML4_START * PML4_SLOT_SIZE - 1`. The kernel region at
-        // and above `KERNEL_PML4_START` is base-owned/shared.
-        let start = Page::<Size4KiB>::from_start_address(VirtAddr::new(0)).unwrap();
-        let end = Page::<Size4KiB>::containing_address(VirtAddr::new(crate::KERNEL_OFFSET - 1));
-        // Safety: The page table is being destroyed and will not be reused.
-        // This function crosses the non-canonical hole.
-        unsafe {
-            self.inner
-                .lock()
-                .clean_up_addr_range(Page::range_inclusive(start, end), &mut allocator);
-        }
-    }
-
     pub(crate) unsafe fn remap_pages(
         &self,
         old_range: PageRange<ALIGN>,
         new_range: PageRange<ALIGN>,
     ) -> Result<UserMutPtr<u8>, page_mgmt::RemapError> {
         let mut start: Page<Size4KiB> =
-            Page::from_start_address(VirtAddr::new(old_range.start as u64))
+            Page::from_start_address(VirtAddr::new(old_range.start() as u64))
                 .or(Err(page_mgmt::RemapError::Unaligned))?;
         let mut new_start: Page<Size4KiB> =
-            Page::from_start_address(VirtAddr::new(new_range.start as u64))
+            Page::from_start_address(VirtAddr::new(new_range.start() as u64))
                 .or(Err(page_mgmt::RemapError::Unaligned))?;
-        let end: Page<Size4KiB> = Page::from_start_address(VirtAddr::new(old_range.end as u64))
+        let end: Page<Size4KiB> = Page::from_start_address(VirtAddr::new(old_range.end() as u64))
             .or(Err(page_mgmt::RemapError::Unaligned))?;
 
         // Note: TLB entries for the old addresses are batch-flushed after all pages
@@ -469,7 +457,7 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         let page_count = (end.start_address() - flush_start.start_address()) / Size4KiB::SIZE;
         flush_tlb_range(flush_start, page_count.trunc());
 
-        Ok(UserMutPtr::from_ptr(new_range.start as *mut u8))
+        Ok(UserMutPtr::from_ptr(new_range.start() as *mut u8))
     }
 
     pub(crate) unsafe fn mprotect_pages(
@@ -477,8 +465,8 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         range: PageRange<ALIGN>,
         new_flags: VmFlags,
     ) -> Result<(), page_mgmt::PermissionUpdateError> {
-        let start = VirtAddr::new(range.start as _);
-        let end = VirtAddr::new(range.end as _);
+        let start = VirtAddr::new(range.start() as _);
+        let end = VirtAddr::new(range.end() as _);
         let new_flags = vmflags_to_pteflags(new_flags) & Self::MPROTECT_PTE_MASK;
         let start: Page<Size4KiB> =
             Page::from_start_address(start).or(Err(page_mgmt::PermissionUpdateError::Unaligned))?;
@@ -499,8 +487,8 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
                     // COW lazy-enable was unimplemented, so granting WRITABLE via a later
                     // fault would land in the unimplemented COW path and kill the task.
                     // Install the writable PTE directly until COW (and shared frames) land.
-                    // FIXME: when COW is implemented, restore the lazy-enable masking that
-                    // was removed here so a R->RW mprotect defers WRITABLE to the fault path.
+                    // FIXME: COW needs lazy write enable and refcounted user frames;
+                    // task-table destruction currently assumes exclusive ownership.
                     if flags != new_flags {
                         match unsafe {
                             inner.update_flags(page, (flags & !Self::MPROTECT_PTE_MASK) | new_flags)
@@ -548,6 +536,7 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
     ///
     /// Page frames whose physical addresses fall within `exec_ranges` are mapped
     /// without `NO_EXECUTE`; all other frames are mapped with `NO_EXECUTE`.
+    /// Frames within `read_only_ranges` are mapped without `WRITABLE`.
     ///
     /// Parent (P2/P3) table entry flags never include `NO_EXECUTE` so that
     /// the NX restriction is applied only at the leaf (P1) level.
@@ -558,6 +547,7 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
         frame_range: PhysFrameRange<Size4KiB>,
         flags: PageTableFlags,
         exec_ranges: Option<&[Range<PhysAddr>]>,
+        read_only_ranges: Option<&[Range<PhysAddr>]>,
     ) -> Result<*mut u8, MapToError<Size4KiB>> {
         let mut allocator = PageTableAllocator::<M>::new();
 
@@ -596,8 +586,8 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
 
             // When exec_ranges are provided, determine per-page flags based
             // on whether the frame falls within an executable region.
-            let page_flags = if let Some(ranges) = exec_ranges {
-                let frame_addr = target_frame.start_address();
+            let frame_addr = target_frame.start_address();
+            let mut page_flags = if let Some(ranges) = exec_ranges {
                 let is_exec = ranges.iter().any(|r| r.contains(&frame_addr));
                 if is_exec {
                     // W^X: if the page is executable, it should not be writable.
@@ -608,6 +598,10 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
             } else {
                 flags
             };
+            if read_only_ranges.is_some_and(|ranges| ranges.iter().any(|r| r.contains(&frame_addr)))
+            {
+                page_flags.remove(PageTableFlags::WRITABLE);
+            }
             // Parent entries use a stable permissive constant, not leaf-derived flags.
             //
             // ACCESSED and DIRTY are pre-set here (mirroring the Linux kernel's
@@ -757,10 +751,9 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
     }
 
     /// This function creates a new empty top-level page table.
-    pub(crate) unsafe fn new_top_level() -> Self {
-        let frame = PageTableAllocator::<M>::allocate_frame(true)
-            .expect("Failed to allocate a new page table frame");
-        unsafe { Self::init(frame.start_address()) }
+    pub(crate) unsafe fn new_top_level() -> Option<Self> {
+        let frame = PageTableAllocator::<M>::allocate_frame(true)?;
+        Some(unsafe { Self::init(frame.start_address()) })
     }
 
     /// Share the VTL1-kernel P3/P2/P1 tables from `source` by copying its
@@ -822,16 +815,100 @@ impl<M: MemoryProvider, const ALIGN: usize> X64PageTable<'_, M, ALIGN> {
 }
 
 impl<M: MemoryProvider, const ALIGN: usize> Drop for X64PageTable<'_, M, ALIGN> {
-    /// Deallocate the physical frame of the top-level page table
+    /// Reclaims owned user frames and private page tables.
+    ///
+    /// No TLB shootdown is needed because it is released after a non-PCID CR3 reload.
     #[allow(clippy::similar_names)]
     fn drop(&mut self) {
         let mut allocator = PageTableAllocator::<M>::new();
-        let p4_va =
-            core::ptr::from_mut::<PageTable>(self.inner.lock().level_4_table_mut()).cast::<u8>();
-        let p4_pa = M::va_to_pa(VirtAddr::new(p4_va as u64));
-        unsafe {
-            allocator.deallocate_frame(PhysFrame::containing_address(p4_pa));
+        let mut inner = self.inner.lock();
+        let p4 = inner.level_4_table_mut();
+
+        // Skip shared VTL1-kernel PML4 entries.
+        for (p4_index, p4_entry) in p4.iter_mut().enumerate().take(KERNEL_PML4_START) {
+            let Ok(p3_frame) = p4_entry.frame() else {
+                p4_entry.set_unused();
+                continue;
+            };
+            let p3 = unsafe { &mut *frame_to_pointer::<M>(p3_frame) };
+
+            for (p3_index, p3_entry) in p3.iter_mut().enumerate() {
+                if p3_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                    crate::debug_serial_println!("BUG: LVBS platform does not support huge pages");
+                    debug_assert!(false, "LVBS platform does not support huge pages");
+                    p3_entry.set_unused();
+                    continue;
+                }
+                let Ok(p2_frame) = p3_entry.frame() else {
+                    p3_entry.set_unused();
+                    continue;
+                };
+                let p2 = unsafe { &mut *frame_to_pointer::<M>(p2_frame) };
+
+                for (p2_index, p2_entry) in p2.iter_mut().enumerate() {
+                    if p2_entry.flags().contains(PageTableFlags::HUGE_PAGE) {
+                        crate::debug_serial_println!(
+                            "BUG: LVBS platform does not support huge pages"
+                        );
+                        debug_assert!(false, "LVBS platform does not support huge pages");
+                        p2_entry.set_unused();
+                        continue;
+                    }
+                    let Ok(p1_frame) = p2_entry.frame() else {
+                        p2_entry.set_unused();
+                        continue;
+                    };
+                    let p1 = unsafe { &mut *frame_to_pointer::<M>(p1_frame) };
+
+                    for (p1_index, p1_entry) in p1.iter_mut().enumerate() {
+                        // Indices >= 256 cannot fall in the user range.
+                        let page_address = (p4_index << PML4_SHIFT)
+                            | (p3_index << P3_SHIFT)
+                            | (p2_index << P2_SHIFT)
+                            | (p1_index << PAGE_SHIFT);
+                        if (crate::USER_ADDR_MIN..crate::USER_ADDR_MAX).contains(&page_address) {
+                            match p1_entry.frame() {
+                                Ok(frame) => {
+                                    // Safety: task user leaf frames are exclusively owned.
+                                    unsafe { allocator.deallocate_frame(frame) };
+                                }
+                                Err(_) if !p1_entry.is_unused() => {
+                                    crate::debug_serial_println!(
+                                        "BUG: leaking malformed task leaf during destruction"
+                                    );
+                                    debug_assert!(false, "malformed task leaf during destruction");
+                                }
+                                Err(_) => {}
+                            }
+                        }
+                        p1_entry.set_unused();
+                    }
+                }
+            }
         }
+
+        let p4_va = core::ptr::from_mut::<PageTable>(p4).cast::<u8>();
+        let p4_pa = M::va_to_pa(VirtAddr::new(p4_va as u64));
+        let start = Page::<Size4KiB>::containing_address(VirtAddr::new(0));
+        let end = Page::<Size4KiB>::containing_address(VirtAddr::new(crate::KERNEL_OFFSET - 1));
+        debug_assert_eq!(usize::from(end.p4_index()), KERNEL_PML4_START - 1);
+
+        // Safety: all private leaves were cleared above.
+        unsafe {
+            inner.clean_up_addr_range(Page::range_inclusive(start, end), &mut allocator);
+        }
+        debug_assert!(
+            inner
+                .level_4_table()
+                .iter()
+                .take(KERNEL_PML4_START)
+                .all(PageTableEntry::is_unused),
+            "task page table dropped with live private mappings"
+        );
+        drop(inner);
+
+        // Safety: owned P4 frame.
+        unsafe { allocator.deallocate_frame(PhysFrame::containing_address(p4_pa)) };
     }
 }
 
@@ -902,7 +979,9 @@ impl<M: MemoryProvider, const ALIGN: usize> PageTableImpl<ALIGN> for X64PageTabl
             TranslateResult::NotMapped => {
                 let mut allocator = PageTableAllocator::<M>::new();
                 // TODO: if it is file-backed, we need to read the page from file
-                let frame = PageTableAllocator::<M>::allocate_frame(true).unwrap();
+                let Some(frame) = PageTableAllocator::<M>::allocate_frame(true) else {
+                    return Err(PageFaultError::AllocationFailed);
+                };
                 // ACCESSED and DIRTY are pre-set here (mirroring the Linux kernel's
                 // `_KERNPG_TABLE`) so the CPU's page-table walker doesn't need an
                 // atomic read-modify-write on this entry the first time it's traversed.

@@ -6,17 +6,12 @@ use core::alloc::{GlobalAlloc, Layout};
 use alloc::vec;
 use alloc::vec::Vec;
 use arrayvec::ArrayVec;
-use litebox::{
-    LiteBox,
-    mm::{
-        PageManager,
-        allocator::SafeZoneAllocator,
-        linux::{
-            CreatePagesFlags, NonZeroAddress, NonZeroPageSize, PAGE_SIZE, PageFaultError,
-            PageRange, VmFlags,
-        },
-    },
-    platform::RawConstPointer,
+use litebox::mm::page::{NonZeroAddress, NonZeroPageSize, PageRange};
+use litebox::{mm::allocator::SafeZoneAllocator, platform::RawConstPointer};
+use litebox_common_linux::{
+    PAGE_SIZE,
+    mm::VmemManager,
+    vmem::{CreatePagesFlags, PageFaultError, VmFlags},
 };
 use spin::mutex::SpinMutex;
 
@@ -36,8 +31,8 @@ use super::pgtable::PageTableImpl;
 const MAX_ORDER: usize = 23;
 
 static ALLOCATOR: SafeZoneAllocator<'static, MAX_ORDER, MockKernel> = SafeZoneAllocator::new();
-/// const Array for VA to PA mapping
-static MAPPING: SpinMutex<ArrayVec<VirtAddr, 1024>> = SpinMutex::new(ArrayVec::new_const());
+/// const Array for VA to PA mapping. Large enough for 2 MiB slab refills (8 MiB mapped each).
+static MAPPING: SpinMutex<ArrayVec<VirtAddr, 8192>> = SpinMutex::new(ArrayVec::new_const());
 
 impl litebox::mm::allocator::MemoryProvider for MockKernel {
     fn alloc(layout: &core::alloc::Layout) -> Option<(usize, usize)> {
@@ -102,6 +97,36 @@ fn test_buddy() {
 }
 
 #[test]
+fn test_too_large_alloc_returns_null() {
+    let layout = Layout::from_size_align(1 << MAX_ORDER, 0x1000).unwrap();
+    let ptr = unsafe { ALLOCATOR.alloc(layout) };
+    assert!(ptr.is_null());
+}
+
+#[test]
+fn test_slab_large_align() {
+    // Keep several allocations live to exercise slots past the start of a slab page.
+    const LIVE: usize = 8;
+    for &(size, align) in &[
+        (0x20, 0x80),
+        (0x20, 0x100),
+        (0x20, 0x1000),
+        (0x20, 0x2000),
+        (0x20, 0x1_0000),
+    ] {
+        let layout = Layout::from_size_align(size, align).unwrap();
+        let ptrs: [*mut u8; LIVE] = core::array::from_fn(|_| unsafe { ALLOCATOR.alloc(layout) });
+        for &ptr in &ptrs {
+            assert!(!ptr.is_null());
+            assert!((ptr as usize).is_multiple_of(align));
+        }
+        for ptr in ptrs {
+            unsafe { ALLOCATOR.dealloc(ptr, layout) };
+        }
+    }
+}
+
+#[test]
 fn test_slab() {
     unsafe {
         let ptr1 = ALLOCATOR.alloc(Layout::from_size_align(0x1000, 0x1000).unwrap());
@@ -138,7 +163,7 @@ fn get_test_pgtable<'a>(
 ) -> X64PageTable<'a, MockKernel, PAGE_SIZE> {
     let p4 = PageTableAllocator::<MockKernel>::allocate_frame(true).unwrap();
     let pgtable = unsafe { X64PageTable::<MockKernel, PAGE_SIZE>::init(p4.start_address()) };
-    pgtable.map_pages(range, flags, true);
+    pgtable.map_pages(range, flags, true).unwrap();
 
     let fault_flags = vmflags_to_pteflags(flags) | PageTableFlags::PRESENT;
     for page in range {
@@ -216,8 +241,7 @@ fn test_vmm_page_fault() {
     let start_addr: usize = 0x1_0000;
     let p4 = PageTableAllocator::<MockKernel>::allocate_frame(true).unwrap();
     let platform = MockKernel::new(p4.start_address());
-    let litebox = LiteBox::new(platform);
-    let vmm = PageManager::<_, PAGE_SIZE>::new(&litebox);
+    let vmm = VmemManager::<_, PAGE_SIZE>::new(platform);
     unsafe {
         assert_eq!(
             vmm.create_writable_pages(

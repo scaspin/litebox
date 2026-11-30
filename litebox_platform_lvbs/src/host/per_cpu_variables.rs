@@ -6,22 +6,31 @@
 use crate::{
     arch::{gdt, instrs::rdmsr},
     mshv::{
-        HV_REGISTER_VP_INDEX, HvMessage, HvMessagePage, HvVpAssistPage, vsm::ControlRegMap,
-        vtl_switch::VtlState, vtl1_mem_layout::PAGE_SIZE,
+        HV_REGISTER_VP_INDEX, HvMessage, HvVpAssistPage, vsm::ControlRegMap, vtl_switch::VtlState,
+        vtl1_mem_layout::PAGE_SIZE,
     },
 };
 use aligned_vec::avec;
-use alloc::boxed::Box;
+use alloc::{
+    alloc::{alloc_zeroed, handle_alloc_error},
+    boxed::Box,
+    sync::Arc,
+};
+use core::alloc::Layout;
 use core::cell::{Cell, UnsafeCell};
 use core::mem::offset_of;
+use litebox::arch::x86_64::{rdgsbase, wrgsbase};
 use litebox::utils::TruncateExt;
-use litebox_common_linux::{rdgsbase, wrgsbase};
 use litebox_common_lvbs::MAX_CORES;
 use x86_64::VirtAddr;
 
-pub const DOUBLE_FAULT_STACK_SIZE: usize = 2 * PAGE_SIZE;
-pub const EXCEPTION_STACK_SIZE: usize = PAGE_SIZE;
-pub const KERNEL_STACK_SIZE: usize = 32 * PAGE_SIZE;
+// Stack sizes plus 4 guard pages fill a buddy block (128 pages debug, 64 release).
+pub const DOUBLE_FAULT_STACK_SIZE: usize = 4 * PAGE_SIZE;
+pub const EXCEPTION_STACK_SIZE: usize = 4 * PAGE_SIZE;
+#[cfg(debug_assertions)]
+pub const KERNEL_STACK_SIZE: usize = 116 * PAGE_SIZE;
+#[cfg(not(debug_assertions))]
+pub const KERNEL_STACK_SIZE: usize = 52 * PAGE_SIZE;
 
 /// Per-CPU VTL1 kernel variables
 #[repr(C, align(4096))]
@@ -31,11 +40,6 @@ pub struct PerCpuVariables {
     /// All fields use `Cell<T>` for interior mutability, so they can be accessed
     /// through `&PerCpuVariables` without requiring `&mut`.
     pub(crate) asm: PerCpuVariablesAsm,
-    double_fault_stack: [u8; DOUBLE_FAULT_STACK_SIZE],
-    _guard_page_0: [u8; PAGE_SIZE],
-    exception_stack: [u8; EXCEPTION_STACK_SIZE],
-    kernel_stack: [u8; KERNEL_STACK_SIZE],
-    _guard_page_1: [u8; PAGE_SIZE],
     /// The below four pages are used for communication with the hypervisor and
     /// must be page-aligned. `UnsafeCell` is used for interior mutability since
     /// the hypervisor can write to or read from them with loose Rust guarantees.
@@ -59,11 +63,64 @@ pub struct PerCpuVariables {
     /// Set once this CPU's preemption timer is configured (see `arch::timer`).
     /// Zero-initialized to `false`.
     pub(crate) preemption_timer_enabled: Cell<bool>,
+    /// True if the preemption timer uses STIMER message mode (see `arch::timer`).
+    /// Zero-initialized to `false`.
+    pub(crate) preemption_timer_message_mode: Cell<bool>,
     /// True while the preemption timer is armed (see `arch::timer`).
     /// Zero-initialized to `false`.
     pub(crate) preemption_armed: Cell<bool>,
     /// Set when a preemption timer killed user-mode code.
     pub(crate) preemption_timeout_killed_user: Cell<bool>,
+    /// This core's CR3 and stack pointer from before entering the vault, restored
+    /// if it panics there (see `vault::abort_on_panic`). `pre_vault_cr3` is nonzero only
+    /// while inside the vault; `pre_vault_rsp` is meaningful only then.
+    pub(crate) pre_vault_cr3: Cell<u64>,
+    pub(crate) pre_vault_rsp: Cell<u64>,
+    /// Reference to the currently loaded page table (`None`: the base page table).
+    active_page_table: UnsafeCell<Option<(usize, Arc<crate::mm::PageTable<PAGE_SIZE>>)>>,
+    stacks: PerCpuStacks,
+}
+
+/// Layout only: allocate as raw memory, never create a reference to the whole arena.
+#[repr(C, align(4096))]
+struct PerCpuStackArena {
+    guard_0: [u8; PAGE_SIZE],
+    double_fault_stack: [u8; DOUBLE_FAULT_STACK_SIZE],
+    guard_1: [u8; PAGE_SIZE],
+    exception_stack: [u8; EXCEPTION_STACK_SIZE],
+    guard_2: [u8; PAGE_SIZE],
+    kernel_stack: [u8; KERNEL_STACK_SIZE],
+    guard_3: [u8; PAGE_SIZE],
+}
+
+const DOUBLE_FAULT_STACK_OFFSET: usize = offset_of!(PerCpuStackArena, double_fault_stack);
+const EXCEPTION_STACK_OFFSET: usize = offset_of!(PerCpuStackArena, exception_stack);
+const KERNEL_STACK_OFFSET: usize = offset_of!(PerCpuStackArena, kernel_stack);
+const STACK_GUARD_OFFSETS: [usize; 4] = [
+    offset_of!(PerCpuStackArena, guard_0),
+    offset_of!(PerCpuStackArena, guard_1),
+    offset_of!(PerCpuStackArena, guard_2),
+    offset_of!(PerCpuStackArena, guard_3),
+];
+
+/// Address of a leaked raw stack arena.
+struct PerCpuStacks {
+    base: usize,
+}
+
+impl PerCpuStacks {
+    const LAYOUT: Layout = Layout::new::<PerCpuStackArena>();
+
+    fn allocate() -> Self {
+        // Safety: nonzero, page-aligned layout. Retain the allocation for the CPU's lifetime.
+        let base = unsafe { alloc_zeroed(Self::LAYOUT) };
+        if base.is_null() {
+            handle_alloc_error(Self::LAYOUT);
+        }
+        Self {
+            base: base as usize,
+        }
+    }
 }
 
 // These Hyper-V pages must be page-aligned.
@@ -78,17 +135,26 @@ impl PerCpuVariables {
     pub const VTL1_XSAVE_MASK: u64 = 0b11; // let XSAVE and XRSTORE deal with x87 and SSE states
     // XSAVE area size for VTL1: 512 bytes (legacy x87+SSE area) + 64 bytes (XSAVE header)
     const VTL1_XSAVE_AREA_SIZE: usize = 512 + 64;
+    const XSAVE_MXCSR_OFFSET: usize = 24;
+    const XSAVE_HEADER_OFFSET: usize = 512;
+    const XSAVE_HEADER_SIZE: usize = 64;
+    const MXCSR_DEFAULT: u32 = 0x1f80;
 
     pub(crate) fn kernel_stack_top(&self) -> u64 {
-        &raw const self.kernel_stack as u64 + (self.kernel_stack.len() - 1) as u64
+        (self.stacks.base + KERNEL_STACK_OFFSET + KERNEL_STACK_SIZE - 1) as u64
+    }
+
+    /// Lowest address of this core's double-fault (IST1) stack.
+    pub(crate) fn double_fault_stack_bottom(&self) -> u64 {
+        (self.stacks.base + DOUBLE_FAULT_STACK_OFFSET) as u64
     }
 
     pub(crate) fn double_fault_stack_top(&self) -> u64 {
-        &raw const self.double_fault_stack as u64 + (self.double_fault_stack.len() - 1) as u64
+        (self.stacks.base + DOUBLE_FAULT_STACK_OFFSET + DOUBLE_FAULT_STACK_SIZE - 1) as u64
     }
 
     pub(crate) fn exception_stack_top(&self) -> u64 {
-        &raw const self.exception_stack as u64 + (self.exception_stack.len() - 1) as u64
+        (self.stacks.base + EXCEPTION_STACK_OFFSET + EXCEPTION_STACK_SIZE - 1) as u64
     }
 
     pub(crate) fn hv_vp_assist_page_as_u64(&self) -> u64 {
@@ -105,17 +171,22 @@ impl PerCpuVariables {
     /// to `HvMessageTypeNone`, signaling the hypervisor that the slot is
     /// free for reuse.
     ///
-    /// This is safe because the SynIC protocol guarantees the hypervisor
-    /// will not overwrite a slot whose `message_type` is non-zero. By
-    /// reading first and clearing last, no concurrent write is possible.
+    /// The SynIC protocol guarantees the hypervisor will not overwrite a slot
+    /// whose `message_type` is non-zero; by reading first and clearing last,
+    /// no concurrent write to this slot is possible. Only this slot is
+    /// accessed, so other slots (e.g., the preemption timer's) are untouched.
     pub(crate) fn take_sint_message(&self, sint_index: usize) -> HvMessage {
-        // SAFETY: interior mutability via `UnsafeCell`. The SynIC protocol
-        // ensures the hypervisor does not concurrently write to this slot
-        // while `message_type != HvMessageTypeNone`.
-        let simp_page = unsafe { &mut *self.hv_simp_page.get().cast::<HvMessagePage>() };
-        let msg = simp_page.sint_message[sint_index];
-        simp_page.sint_message[sint_index].header.message_type = 0; // HvMessageTypeNone
-        msg
+        assert!(sint_index < PAGE_SIZE / size_of::<HvMessage>());
+        // SAFETY: the slot is in bounds (asserted) of the page-aligned SIMP
+        // page, so `message_type` is 4-byte aligned. Raw volatile accesses via
+        // the `UnsafeCell` create no reference to the page, which the
+        // hypervisor and the timer (another slot) also write.
+        unsafe {
+            let slot = self.hv_simp_page.get().cast::<HvMessage>().add(sint_index);
+            let msg = slot.read_volatile();
+            (&raw mut (*slot).header.message_type).write_volatile(0); // HvMessageTypeNone
+            msg
+        }
     }
 
     /// Run a closure with a shared reference to the VP assist page.
@@ -189,6 +260,13 @@ impl PerCpuVariables {
         self.gdt.get().map(gdt::GdtWrapper::get_segment_selectors)
     }
 
+    /// Return the kernel data segment selector
+    pub(crate) fn get_kernel_data_selector(&self) -> Option<u16> {
+        self.gdt
+            .get()
+            .map(gdt::GdtWrapper::get_kernel_data_selector)
+    }
+
     /// Allocate XSAVE areas for saving/restoring the extended states of each core.
     /// These buffers are allocated once and never deallocated.
     ///
@@ -239,6 +317,33 @@ impl PerCpuVariables {
         pcv_asm.set_vtl1_kernel_xsave_area_addr(vtl1_kernel_xsave_area.as_ptr() as usize);
         pcv_asm.set_vtl1_user_xsave_area_addr(vtl1_user_xsave_area.as_ptr() as usize);
         pcv_asm.set_vtl1_xsave_mask(vtl1_xsave_mask);
+    }
+
+    /// Returns the active task page table matching `page_table_id`.
+    pub(crate) fn active_page_table(
+        &self,
+        page_table_id: usize,
+    ) -> Option<Arc<crate::mm::PageTable<PAGE_SIZE>>> {
+        // Safety: This field is private to the current core.
+        unsafe { &*self.active_page_table.get() }
+            .as_ref()
+            .filter(|(id, _)| *id == page_table_id)
+            .map(|(_, page_table)| Arc::clone(page_table))
+    }
+
+    /// Replaces and returns the active task page table.
+    ///
+    /// # Safety
+    ///
+    /// CR3 must no longer reference the previous table. A new ID must match
+    /// CR3. Interrupts must be disabled, and this must not run in exception context.
+    pub(crate) unsafe fn replace_active_page_table(
+        &self,
+        page_table: Option<(usize, Arc<crate::mm::PageTable<PAGE_SIZE>>)>,
+    ) -> Option<(usize, Arc<crate::mm::PageTable<PAGE_SIZE>>)> {
+        // Safety: Core-local, IRQs are disabled, and the update cannot fault.
+        // Return the old owner so the caller can drop it after restoring IRQs.
+        unsafe { core::mem::replace(&mut *self.active_page_table.get(), page_table) }
     }
 }
 
@@ -295,9 +400,9 @@ pub struct PerCpuVariablesAsm {
     /// Upper 32 bits of VTL1 XSAVE mask (for edx in xsave/xrstor)
     vtl1_xsave_mask_hi: Cell<u32>,
     /// XSAVE/XRSTOR state tracking for VTL1 kernel:
-    ///   0: never saved - XSAVE uses plain xsave, XRSTOR skips
-    ///   1: saved but not restored - XSAVE uses plain xsave, XRSTOR executes and sets to 2
-    ///   2: restored at least once - XSAVE uses xsaveopt (safe), XRSTOR executes
+    ///   0: never saved - XSAVE sets to 1; XRSTOR loads init state and leaves at 0
+    ///   1: saved but not restored - use XSAVE; XRSTOR restores saved state and sets to 2
+    ///   2: restored saved state - use XSAVEOPT; XRSTOR restores saved state
     /// Reset to 0 at each VTL1 entry (OP-TEE SMC call) since returning to VTL0 invalidates CPU tracking.
     vtl1_kernel_xsaved: Cell<u8>,
     /// XSAVE/XRSTOR state tracking for VTL1 user (see `vtl1_kernel_xsaved` for state values and reset).
@@ -308,6 +413,9 @@ pub struct PerCpuVariablesAsm {
     /// handling its syscalls/exceptions. Analogous to
     /// `is_in_guest` on the userland platforms.
     is_in_user: Cell<u8>,
+    /// Selector used as the `verw` operand to clear CPU buffers right before
+    /// returning to user mode (see `arch::spec_ctrl`). 0 disables the clearing.
+    verw_sel: Cell<u16>,
 }
 
 impl PerCpuVariablesAsm {
@@ -348,6 +456,14 @@ impl PerCpuVariablesAsm {
     }
     pub fn set_vtl1_user_xsave_area_addr(&self, addr: usize) {
         self.vtl1_user_xsave_area_addr.set(addr);
+    }
+    /// Enable CPU buffer clearing on return to user mode with `sel` as the
+    /// `verw` operand (a writable data segment selector).
+    pub fn set_verw_sel(&self, sel: u16) {
+        self.verw_sel.set(sel);
+    }
+    pub const fn verw_sel_offset() -> usize {
+        offset_of!(PerCpuVariablesAsm, verw_sel)
     }
     pub fn set_vtl1_xsave_mask(&self, mask: u64) {
         self.vtl1_xsave_mask_lo.set((mask & 0xffff_ffff) as u32);
@@ -423,13 +539,34 @@ impl PerCpuVariablesAsm {
     pub fn get_user_context_top_addr(&self) -> usize {
         self.user_context_top_addr.get()
     }
-    /// Reset VTL1 xsaved flags to 0 at each VTL1 entry (OP-TEE SMC call).
+    /// Reset VTL1 xsaved flags and the user XSAVE area at each VTL1 entry (OP-TEE SMC call).
     /// This ensures:
-    /// - XRSTOR is skipped until XSAVE populates valid data (no spurious restores on fresh entry)
+    /// - User XRSTOR loads init state until XSAVE populates valid data
     /// - XSAVEOPT is only used after XRSTOR establishes tracking within this VTL1 invocation
     pub fn reset_vtl1_xsaved(&self) {
         self.vtl1_kernel_xsaved.set(0);
         self.vtl1_user_xsaved.set(0);
+
+        let area = self.vtl1_user_xsave_area_addr.get() as *mut u8;
+        debug_assert!(!area.is_null(), "user XSAVE area is not allocated");
+        if area.is_null() {
+            return;
+        }
+        // Safety: The user XSAVE area is a live, 64-byte-aligned allocation of
+        // at least 576 bytes, exclusively owned by this core. The offsets below
+        // are in bounds and aligned for their respective writes.
+        #[expect(
+            clippy::cast_ptr_alignment,
+            reason = "XSAVE areas are 64-byte aligned and each offset preserves the write alignment"
+        )]
+        unsafe {
+            area.add(PerCpuVariables::XSAVE_MXCSR_OFFSET)
+                .cast::<u32>()
+                .write(PerCpuVariables::MXCSR_DEFAULT);
+            // Clear XSTATE_BV, XCOMP_BV, and all reserved header bytes.
+            area.add(PerCpuVariables::XSAVE_HEADER_OFFSET)
+                .write_bytes(0, PerCpuVariables::XSAVE_HEADER_SIZE);
+        }
     }
 }
 
@@ -484,6 +621,7 @@ fn get_per_cpu_variables_ptr() -> *mut PerCpuVariables {
 /// # Panics
 /// Panics if the heap allocation fails.
 pub fn allocate_per_cpu_variables() {
+    let stacks = PerCpuStacks::allocate();
     let mut per_cpu_variables = Box::<PerCpuVariables>::new_uninit();
     // Safety: `PerCpuVariables` is too large for the stack, so we zero-init
     // via `write_bytes` then fix up the `vp_index` sentinel. Zero is valid
@@ -493,6 +631,8 @@ pub fn allocate_per_cpu_variables() {
     let per_cpu_variables = unsafe {
         let ptr = per_cpu_variables.as_mut_ptr();
         ptr.write_bytes(0, 1);
+        core::ptr::addr_of_mut!((*ptr).active_page_table).write(UnsafeCell::new(None));
+        core::ptr::addr_of_mut!((*ptr).stacks).write(stacks);
         // Set the "uninitialized" sentinel for vp_index (0 is a valid VP index).
         core::ptr::addr_of_mut!((*ptr).vp_index).write(Cell::new(u32::MAX));
         per_cpu_variables.assume_init()
@@ -503,6 +643,31 @@ pub fn allocate_per_cpu_variables() {
     let addr = &raw const *pcv as u64;
     unsafe {
         wrgsbase(addr.trunc());
+    }
+}
+
+/// Unmap this CPU's stack guards before enabling interrupts.
+/// Requires the permanent page table, hypercalls, and VTL1 VP tracking.
+/// The raw stack arena stays allocated; guard pages must never be accessed.
+///
+/// # Panics
+///
+/// Panics if the stack layout contains a guard that is not page-aligned.
+pub fn unmap_per_cpu_stack_guards(manager: &crate::PageTableManager) {
+    use litebox::mm::page::PageRange;
+
+    let base = with_per_cpu_variables(|pcv| pcv.stacks.base);
+    for offset in STACK_GUARD_OFFSETS {
+        let start = base + offset;
+        let range =
+            PageRange::new(start, start + PAGE_SIZE).expect("stack guard range is page-aligned");
+        // SAFETY: The range contains aligned, unused guards in a leaked allocation. Retain backing
+        // frames and shared page tables; flush stale translations on all CPUs.
+        let _ = unsafe {
+            manager
+                .base_page_table
+                .unmap_pages(range, false, true, false)
+        };
     }
 }
 

@@ -3,12 +3,13 @@
 
 //! The path-management/permissions/... layer, that sits above [`super::backend`].
 
+use alloc::collections::VecDeque;
 use alloc::string::String;
+use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
 
 use crate::fs::UserInfo;
-use crate::path::Arg;
 use crate::{LiteBox, fd::TypedFd, sync};
 
 use super::errors::{
@@ -19,24 +20,22 @@ use super::errors::{
 use super::{
     FileType, Mode, OFlags,
     backend::{
-        DirHandle, Handle, HandleRef, PermissionCheck, PermissionInfo, SeekBehavior, WalkOutcome,
-        WalkStopReason, WalkingDirHandle,
+        CreationMetadata, DirHandle, Handle, HandleRef, PermissionCheck, PermissionInfo,
+        Permissioned, SeekBehavior, WalkOutcome, WalkStopReason, WalkingDirHandle,
     },
 };
 
+/// Maximum number of symbolic links followed while resolving a single path; following more fails
+/// with [`PathError::TooManySymlinks`].
+const MAX_SYMLINKS: usize = 40;
+
 /// The north-facing filesystem entry point, generic over a [`Backend`](super::backend::Backend).
-// NOTE(jayb): the `Context` separation is in preparation for multi-process support; specifically,
-// each guest process would have their own `Context` but would share the resolver. Currently, since
-// we are using the `FileSystem` trait for migration, the interfaces do not show the full actual
-// separated context support (yet!). Nonetheless, future changes will separate this out.
 pub struct Resolver<
     Platform: sync::RawSyncPrimitivesProvider,
     Backend: super::backend::Backend + 'static,
 > {
     litebox: LiteBox<Platform>,
     backend: Backend,
-    /// Stand-in for the per-caller context, until callers own their own. See the note above.
-    migration_context: Context,
 }
 
 impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'static>
@@ -48,79 +47,58 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         Self {
             litebox: litebox.clone(),
             backend,
-            migration_context: Context::new(),
         }
-    }
-
-    /// Set the acting user for all subsequent operations, returning the previous one.
-    ///
-    /// Non-test callers set up whatever needs a different user while constructing the backend;
-    /// this exists so that the tests can exercise operations that depend on the acting user.
-    ///
-    /// TODO(jayb): transitionary `pub(super)` accessor; this should go away once callers own their
-    /// own [`Context`], at which point they can set the acting user directly.
-    #[cfg(test)]
-    pub(super) fn swap_acting_user(&mut self, user: UserInfo) -> UserInfo {
-        core::mem::replace(&mut self.migration_context.user_info, user)
-    }
-
-    /// Direct access to the backend, so that the tests can reach backend-owned state (namely its
-    /// own copy of the acting user).
-    ///
-    /// TODO(jayb): transitionary `pub(super)` accessor; this should go away along with the
-    /// backend's copy of the acting user.
-    #[cfg(test)]
-    pub(super) fn backend_mut(&mut self) -> &mut Backend {
-        &mut self.backend
     }
 }
 
 /// Per-call resolution context.  The user may hold and mutate this as they wish.
+///
+/// This struct is deliberately cheap to clone.
+// NOTE(jayb): I generally dislike getters/setters for fields of a data-like struct (e.g., see
+// acting_user and set_acting_user here), but I'm putting these here since I am not yet convinced
+// that we won't need more things in the context, nor am I convinced that we might not need the
+// ability to lock down how contexts are made/used. In some sense, I am forcing some chokepoints
+// here. In the future, we might flatten these out and just allow access to the fields directly.
 #[derive(Clone, Debug)]
 pub struct Context {
     /// Current working directory.
-    ///
-    /// An empty list is equivalent to `/`. Guaranteed to never have `.` or `..`.
-    cwd: Vec<String>,
+    cwd: Arc<ResolvedPath>,
     /// Effective user for permission checks.
     user_info: UserInfo,
 }
 
 impl Context {
+    /// The user that operations on this context act as.
+    #[must_use]
+    pub fn acting_user(&self) -> UserInfo {
+        self.user_info
+    }
+
+    /// Set the user that operations on this context act as.
+    pub fn set_acting_user(&mut self, user: UserInfo) {
+        self.user_info = user;
+    }
+
+    /// The current working directory.
+    #[must_use]
+    pub fn cwd(&self) -> &ResolvedPath {
+        &self.cwd
+    }
+
+    /// Set the current working directory.
+    pub fn set_cwd(&mut self, cwd: ResolvedPath) {
+        self.cwd = Arc::new(cwd);
+    }
+
     /// A new default context, anchored at `/` for a non-root user.
     pub fn new() -> Context {
         Self {
-            cwd: vec![],
+            cwd: Arc::new(ResolvedPath { components: vec![] }),
             user_info: UserInfo {
                 user: 1000,
                 group: 1000,
             },
         }
-    }
-
-    /// Resolve `path` against the current context.
-    // XXX(jayb): if/when we support chroot, we might need to tweak this to not allow "escaping"
-    // outside the chrooted part.
-    // XXX(jayb): since we are migrating all resolution into the resolver, we probably don't need
-    // `Arg` anymore, so could get rid of it in the future.
-    fn resolve(&self, path: impl Arg) -> Result<ResolvedPath, PathError> {
-        let mut components = if path.as_rust_str()?.starts_with('/') {
-            vec![]
-        } else {
-            self.cwd.clone()
-        };
-        for component in path.components()? {
-            match component {
-                "" | "." => {}
-                ".." => {
-                    let _ = components.pop();
-                }
-                _ => {
-                    components.push(component.into());
-                }
-            }
-        }
-        Ok(ResolvedPath { components })
     }
 
     fn can_execute(&self, permissions: &PermissionInfo) -> bool {
@@ -160,9 +138,26 @@ impl Default for Context {
     }
 }
 
-/// Absolute normalized path, must only be created from [`Context::resolve`].
-struct ResolvedPath {
+/// Absolute normalized path, must only be created by [`Resolver`]'s path resolution.
+///
+/// Note that a resolved path does not imply that it exists within the file system, merely that it
+/// is an absolute normalized path.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ResolvedPath {
+    // Note: an empty path is equivalent to `/`.
     components: Vec<String>,
+}
+
+impl core::fmt::Display for ResolvedPath {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        for component in &self.components {
+            write!(f, "/{component}")?;
+        }
+        if self.components.is_empty() {
+            f.write_str("/")?;
+        }
+        Ok(())
+    }
 }
 
 impl ResolvedPath {
@@ -193,32 +188,207 @@ enum SearchScope {
 }
 
 impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'static>
-    super::private::Sealed for Resolver<Platform, Backend>
-{
-}
-
-impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'static>
     Resolver<Platform, Backend>
 {
-    fn parent_dir_and_name<'a>(
+    /// Resolve a path to its physical location, following symbolic links.
+    pub fn resolve_following_symlinks(
         &self,
         context: &Context,
-        path: &'a ResolvedPath,
-    ) -> Result<Option<(WalkedDir<'_>, &'a str)>, WalkError> {
+        path: &str,
+    ) -> Result<ResolvedPath, WalkError> {
+        self.resolve_path(context, path, true, false)
+    }
+
+    // XXX(jayb): callers rewalk the result, so this is non-atomic and walks twice; returning the
+    // final walking handle alongside the path would fix both.
+    // XXX(jayb): if/when we support chroot, we might need to tweak this to not allow "escaping"
+    // outside the chrooted part.
+    fn resolve_path(
+        &self,
+        context: &Context,
+        path: &str,
+        follow_final: bool,
+        allow_missing: bool,
+    ) -> Result<ResolvedPath, WalkError> {
+        let mut pending: VecDeque<String> = if path.starts_with('/') {
+            VecDeque::new()
+        } else {
+            context.cwd.components.iter().cloned().collect()
+        };
+        pending.extend(
+            path.split('/')
+                .filter(|part| !part.is_empty())
+                .map(String::from),
+        );
+        let mut require_directory = path.ends_with('/');
+        let mut resolved = Vec::new();
+        let mut from = self.backend.root();
+        let mut links = 0;
+        while let Some(name) = pending.front() {
+            match name.as_str() {
+                "." => {
+                    pending.pop_front();
+                    continue;
+                }
+                ".." => {
+                    pending.pop_front();
+                    resolved.pop();
+                    let components: Vec<_> = resolved.iter().map(String::as_str).collect();
+                    from = self
+                        .walk_to_directory(context, self.backend.root(), &components, &components)?
+                        .handle;
+                    continue;
+                }
+                _ => {}
+            }
+            let components: Vec<_> = pending
+                .iter()
+                .take_while(|part| !matches!(part.as_str(), "." | ".."))
+                .map(String::as_str)
+                .collect();
+            let run_len = components.len();
+            let outcome = match self.backend.walk_directories(from, &components) {
+                Ok(outcome) => outcome,
+                Err(WalkError::PathError(PathError::NoSuchFileOrDirectory)) => {
+                    if allow_missing && !require_directory && run_len == pending.len() {
+                        // A failed batch does not identify the missing component. Validate its
+                        // parent before allowing creation of only the final name.
+                        let parent: Vec<_> = resolved
+                            .iter()
+                            .map(String::as_str)
+                            .chain(components[..run_len - 1].iter().copied())
+                            .collect();
+                        self.walk_to_directory(context, self.backend.root(), &parent, &parent)?;
+                        resolved.extend(pending);
+                        return Ok(ResolvedPath {
+                            components: resolved,
+                        });
+                    }
+                    return Err(if run_len == pending.len() {
+                        PathError::NoSuchFileOrDirectory
+                    } else {
+                        PathError::MissingComponent
+                    }
+                    .into());
+                }
+                Err(error) => return Err(error),
+            };
+            let continuing = matches!(outcome.stop_reason, WalkStopReason::Continue);
+            Self::check_walk_permissions(
+                context,
+                &components,
+                &outcome,
+                if run_len == pending.len() && !continuing {
+                    SearchScope::ParentsOnly
+                } else {
+                    SearchScope::AllComponents
+                },
+            )?;
+            let walked = outcome.components.len();
+            assert!(walked <= run_len);
+            resolved.extend(pending.drain(..walked));
+            match outcome.stop_reason {
+                WalkStopReason::CompleteDirectory => {
+                    assert_eq!(walked, run_len);
+                    from = outcome.last;
+                }
+                WalkStopReason::StoppedAtNonDirectory {
+                    file_type: FileType::SymbolicLink,
+                } => {
+                    let name = pending.pop_front().expect("symlink is the next component");
+                    let final_component = pending.is_empty();
+                    if final_component && !follow_final && !require_directory {
+                        resolved.push(name);
+                        return Ok(ResolvedPath {
+                            components: resolved,
+                        });
+                    }
+                    links += 1;
+                    if links > MAX_SYMLINKS {
+                        return Err(PathError::TooManySymlinks.into());
+                    }
+                    let target = self.backend.read_link_at(&outcome.last, &name)?;
+                    if target.starts_with('/') {
+                        resolved.clear();
+                        from = self.backend.root();
+                    } else {
+                        from = outcome.last;
+                    }
+                    if final_component && target.ends_with('/') {
+                        require_directory = true;
+                    }
+                    for part in target.split('/').filter(|part| !part.is_empty()).rev() {
+                        pending.push_front(String::from(part));
+                    }
+                }
+                WalkStopReason::StoppedAtNonDirectory { .. } => {
+                    let name = pending
+                        .pop_front()
+                        .expect("non-directory is the next component");
+                    if !pending.is_empty() || require_directory {
+                        return Err(PathError::ComponentNotADirectory.into());
+                    }
+                    resolved.push(name);
+                    return Ok(ResolvedPath {
+                        components: resolved,
+                    });
+                }
+                WalkStopReason::Continue => {
+                    assert!(walked > 0 && walked < run_len);
+                    from = outcome.last;
+                }
+            }
+        }
+        Ok(ResolvedPath {
+            components: resolved,
+        })
+    }
+
+    fn parent_dir_and_name(
+        &self,
+        context: &Context,
+        path: &str,
+    ) -> Result<Option<(WalkedDir<'_>, String)>, WalkError> {
         // Return the walking handle rather than an owned directory handle so backends can keep any
         // locks acquired during path resolution held across the final operation. This lets e.g.
         // "walk parent + mutate child" stay atomic.
-        let Some((parent_components, name)) = path.parent_and_name() else {
+        let trimmed = path.trim_end_matches('/');
+        if trimmed.is_empty() {
             return Ok(None);
+        }
+        let (parent_path, name) = match trimmed.rsplit_once('/') {
+            Some(("", name)) => ("/", name),
+            Some(parts) => parts,
+            None => ("", trimmed),
         };
+        // Entry mutations resolve the parent but retain the final name, so neither a link nor
+        // a final `.`/`..` can redirect a removal to an ordinary target directory.
+        let parent_path = self.resolve_following_symlinks(context, parent_path)?;
+        let parent_components: Vec<_> = parent_path.components.iter().map(String::as_str).collect();
         let parent = self.walk_to_directory(
             context,
             self.backend.root(),
             &parent_components,
-            #[cfg(debug_assertions)]
             &parent_components,
         )?;
-        Ok(Some((parent, name)))
+        Ok(Some((parent, String::from(name))))
+    }
+
+    /// Read a symbolic link's stored target, without following the final link.
+    pub fn read_link(&self, context: &Context, path: &str) -> Result<String, WalkError> {
+        let path = self.resolve_path(context, path, false, false)?;
+        let Some((components, name)) = path.parent_and_name() else {
+            return Err(PathError::InvalidPathname.into());
+        };
+        let parent =
+            self.walk_to_directory(context, self.backend.root(), &components, &components)?;
+        let outcome = self.backend.walk_directories(parent.handle, &[name])?;
+        match outcome.stop_reason {
+            WalkStopReason::StoppedAtNonDirectory {
+                file_type: FileType::SymbolicLink,
+            } => self.backend.read_link_at(&outcome.last, name),
+            _ => Err(PathError::InvalidPathname.into()),
+        }
     }
 
     /// Whether `context` may add or remove entries in `dir`.
@@ -248,11 +418,16 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             })
     }
 
-    /// Resolve `path` to an owned handle on the file or directory it names.
+    /// Resolve `path` to an owned handle on the file or directory it names, plus how permissions
+    /// on it are to be checked.
     ///
     /// The handle is taken with [`OFlags::PATH`], as it addresses the object for operations that
     /// do not read or write its contents, and thus needs no access permissions on it.
-    fn path_handle(&self, context: &Context, path: &ResolvedPath) -> Result<Handle, WalkError> {
+    fn path_handle(
+        &self,
+        context: &Context,
+        path: &ResolvedPath,
+    ) -> Result<Permissioned<Handle>, WalkError> {
         let map_open_error = |error| match error {
             OpenError::PathError(error) => WalkError::PathError(error),
             _ => WalkError::Io,
@@ -263,28 +438,47 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                 .backend
                 .owned_dir_at(self.backend.root(), OFlags::PATH)
                 .map_err(map_open_error)?;
-            return Ok(Handle::Dir(root));
+            // A backend root reports no permission metadata, so the backend is left to enforce
+            // whatever it wants on it.
+            return Ok(Permissioned {
+                item: Handle::Dir(root),
+                permissions: PermissionCheck::ByBackend,
+            });
         }
         let (outcome, walked) = self.walk_path(
             context,
             self.backend.root(),
             &components,
-            #[cfg(debug_assertions)]
             &components,
             SearchScope::ParentsOnly,
         )?;
         match outcome.stop_reason {
-            WalkStopReason::CompleteDirectory => Ok(Handle::Dir(
-                self.backend
+            WalkStopReason::CompleteDirectory => {
+                let permissions = outcome
+                    .components
+                    .last()
+                    .map_or(PermissionCheck::ByBackend, |component| {
+                        component.permissions.clone()
+                    });
+                let dir = self
+                    .backend
                     .owned_dir_at(outcome.last, OFlags::PATH)
-                    .map_err(map_open_error)?,
-            )),
-            WalkStopReason::StoppedAtNonDirectory => Ok(Handle::File(
-                self.backend
+                    .map_err(map_open_error)?;
+                Ok(Permissioned {
+                    item: Handle::Dir(dir),
+                    permissions,
+                })
+            }
+            WalkStopReason::StoppedAtNonDirectory { .. } => {
+                let file = self
+                    .backend
                     .open_file_at(outcome.last, components[walked], OFlags::PATH)
-                    .map_err(map_open_error)?
-                    .item,
-            )),
+                    .map_err(map_open_error)?;
+                Ok(Permissioned {
+                    item: Handle::File(file.item),
+                    permissions: file.permissions,
+                })
+            }
             WalkStopReason::Continue => {
                 // `walk_path` validates stop reasons before returning.
                 unreachable!()
@@ -297,7 +491,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         context: &Context,
         from: WalkingDirHandle<'a>,
         components: &[&str],
-        #[cfg(debug_assertions)] absolute_components: &[&str],
+        absolute_components: &[&str],
     ) -> Result<WalkedDir<'a>, WalkError> {
         if components.is_empty() {
             // TODO(jayb): Decide whether empty walks from a non-root handle need permission checks.
@@ -307,42 +501,47 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             });
         }
 
-        let outcome =
-            self.backend
-                .walk_directories(from, components)
+        let mut from = from;
+        let mut offset = 0;
+        loop {
+            let outcome = self
+                .backend
+                .walk_directories(from, &components[offset..])
                 .map_err(|error| match error {
                     WalkError::PathError(PathError::NoSuchFileOrDirectory) => {
                         PathError::MissingComponent.into()
                     }
                     error => error,
                 })?;
-        Self::check_walk_permissions(
-            context,
-            #[cfg(debug_assertions)]
-            absolute_components,
-            &outcome,
-            SearchScope::AllComponents,
-        )?;
+            let continuing = matches!(outcome.stop_reason, WalkStopReason::Continue);
+            Self::check_walk_permissions(
+                context,
+                &absolute_components[offset..],
+                &outcome,
+                SearchScope::AllComponents,
+            )?;
+            let walked = outcome.components.len();
+            offset += walked;
 
-        match outcome.stop_reason {
-            WalkStopReason::CompleteDirectory => {
-                assert_eq!(outcome.components.len(), components.len());
-                let permissions = outcome
-                    .components
-                    .last()
-                    .map(|component| component.permissions.clone());
-                Ok(WalkedDir {
-                    handle: outcome.last,
-                    permissions,
-                })
-            }
-            WalkStopReason::StoppedAtNonDirectory => {
-                Err(WalkError::PathError(PathError::ComponentNotADirectory))
-            }
-            WalkStopReason::Continue => {
-                // TODO(jayb): Continue walking from `outcome.last` once partial backend walks are
-                // supported by the resolver.
-                unimplemented!("partial backend walks are not supported yet")
+            match outcome.stop_reason {
+                WalkStopReason::CompleteDirectory => {
+                    assert_eq!(walked, components.len() - (offset - walked));
+                    let permissions = outcome
+                        .components
+                        .last()
+                        .map(|component| component.permissions.clone());
+                    return Ok(WalkedDir {
+                        handle: outcome.last,
+                        permissions,
+                    });
+                }
+                WalkStopReason::StoppedAtNonDirectory { .. } => {
+                    return Err(WalkError::PathError(PathError::ComponentNotADirectory));
+                }
+                WalkStopReason::Continue => {
+                    assert!(continuing && walked > 0 && offset < components.len());
+                    from = outcome.last;
+                }
             }
         }
     }
@@ -352,42 +551,50 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         context: &Context,
         from: WalkingDirHandle<'a>,
         components: &[&str],
-        #[cfg(debug_assertions)] absolute_components: &[&str],
+        absolute_components: &[&str],
         scope: SearchScope,
     ) -> Result<(WalkOutcome<WalkingDirHandle<'a>>, usize), WalkError> {
-        assert!(!components.is_empty());
-        let outcome = self.backend.walk_directories(from, components)?;
-        Self::check_walk_permissions(
-            context,
-            #[cfg(debug_assertions)]
-            absolute_components,
-            &outcome,
-            scope,
-        )?;
+        assert_ne!(components, [] as [&str; 0]);
+        let mut from = from;
+        let mut offset = 0;
+        loop {
+            let outcome = self.backend.walk_directories(from, &components[offset..])?;
+            let continuing = matches!(outcome.stop_reason, WalkStopReason::Continue);
+            Self::check_walk_permissions(
+                context,
+                &absolute_components[offset..],
+                &outcome,
+                if continuing {
+                    SearchScope::AllComponents
+                } else {
+                    scope
+                },
+            )?;
 
-        let walked = outcome.components.len();
-        match outcome.stop_reason {
-            WalkStopReason::CompleteDirectory => {
-                assert_eq!(walked, components.len());
-                Ok((outcome, walked))
-            }
-            WalkStopReason::StoppedAtNonDirectory if walked + 1 == components.len() => {
-                Ok((outcome, walked))
-            }
-            WalkStopReason::StoppedAtNonDirectory => {
-                Err(WalkError::PathError(PathError::ComponentNotADirectory))
-            }
-            WalkStopReason::Continue => {
-                // TODO(jayb): Continue walking from `outcome.last` once partial backend walks are
-                // supported by the resolver.
-                unimplemented!("partial backend walks are not supported yet")
+            let walked = outcome.components.len();
+            offset += walked;
+            match outcome.stop_reason {
+                WalkStopReason::CompleteDirectory => {
+                    assert_eq!(walked, components.len() - (offset - walked));
+                    return Ok((outcome, offset));
+                }
+                WalkStopReason::StoppedAtNonDirectory { .. } if offset == components.len() - 1 => {
+                    return Ok((outcome, offset));
+                }
+                WalkStopReason::StoppedAtNonDirectory { .. } => {
+                    return Err(WalkError::PathError(PathError::ComponentNotADirectory));
+                }
+                WalkStopReason::Continue => {
+                    assert!(continuing && walked > 0 && offset < components.len());
+                    from = outcome.last;
+                }
             }
         }
     }
 
     fn check_walk_permissions(
         context: &Context,
-        #[cfg(debug_assertions)] absolute_components: &[&str],
+        absolute_components: &[&str],
         outcome: &WalkOutcome<WalkingDirHandle<'_>>,
         scope: SearchScope,
     ) -> Result<(), PathError> {
@@ -405,41 +612,28 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             if !allowed {
                 // TODO(jayb): a [`SearchScope::AndReadableTarget`] target denying *read* permission
                 // reports `NoSearchPerms` too. Clean up during filesystem errors overhaul.
-                return Err(PathError::NoSearchPerms {
-                    #[cfg(debug_assertions)]
-                    dir: {
-                        let mut path = String::new();
-                        for component in &absolute_components[..=idx] {
-                            path.push('/');
-                            path.push_str(component);
-                        }
-                        path
-                    },
-                    #[cfg(debug_assertions)]
-                    perms: permissions.mode,
-                });
+                litebox_util_log::debug!(
+                    dir:% = alloc::format!("/{}", absolute_components[..=idx].join("/")),
+                    perms:? = permissions.mode;
+                    "no search permission"
+                );
+                return Err(PathError::NoSearchPerms);
             }
         }
         Ok(())
     }
 }
 
-// NOTE(jayb): purely as a migration feature, until we have completely separated contexts. See
-// comment on [`Resolver`].
 impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'static>
     Resolver<Platform, Backend>
 {
-    fn context_pre_context_management_changes(&self) -> &Context {
-        &self.migration_context
-    }
-}
-
-impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend + 'static>
-    super::FileSystem for Resolver<Platform, Backend>
-{
-    fn open(
+    /// Opens a file
+    ///
+    /// The `mode` is only significant when creating a file
+    pub fn open(
         &self,
-        path: impl Arg,
+        context: &Context,
+        path: &str,
         mut flags: OFlags,
         mode: Mode,
     ) -> Result<TypedFd<Self>, OpenError> {
@@ -467,8 +661,17 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             flags &= OFlags::PATH | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
         }
 
-        let context = self.context_pre_context_management_changes();
-        let path = context.resolve(path)?;
+        let path = self
+            .resolve_path(
+                context,
+                path,
+                !flags.contains(OFlags::NOFOLLOW) && !flags.contains(OFlags::CREAT | OFlags::EXCL),
+                flags.contains(OFlags::CREAT),
+            )
+            .map_err(|error| match error {
+                WalkError::Io => OpenError::Io,
+                WalkError::PathError(error) => error.into(),
+            })?;
         let access_mode = flags & (OFlags::WRONLY | OFlags::RDWR);
         let read_allowed = access_mode == OFlags::RDONLY || access_mode == OFlags::RDWR;
         let write_allowed = access_mode == OFlags::WRONLY || access_mode == OFlags::RDWR;
@@ -501,7 +704,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             context,
             self.backend.root(),
             &components,
-            #[cfg(debug_assertions)]
             &components,
             if path_only {
                 SearchScope::ParentsOnly
@@ -520,15 +722,29 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                 ))
             }
             Ok((outcome, walked))
-                if outcome.stop_reason == WalkStopReason::StoppedAtNonDirectory =>
+                if matches!(
+                    outcome.stop_reason,
+                    WalkStopReason::StoppedAtNonDirectory { .. }
+                ) =>
             {
                 let name = components[walked];
-                // TODO(jayb): Reject O_CREAT | O_EXCL before invoking the backend, so open-time
-                // side effects like truncation cannot happen before AlreadyExists is returned.
-                let file = self.backend.open_file_at(outcome.last, name, flags)?;
                 if flags.contains(OFlags::CREAT) && flags.contains(OFlags::EXCL) {
                     return Err(OpenError::AlreadyExists);
                 }
+                if outcome.stop_reason
+                    == (WalkStopReason::StoppedAtNonDirectory {
+                        file_type: FileType::SymbolicLink,
+                    })
+                    && !flags.contains(OFlags::PATH | OFlags::NOFOLLOW)
+                {
+                    return Err(if flags.contains(OFlags::DIRECTORY) {
+                        PathError::ComponentNotADirectory
+                    } else {
+                        PathError::TooManySymlinks
+                    }
+                    .into());
+                }
+                let file = self.backend.open_file_at(outcome.last, name, flags)?;
                 if !path_only
                     && let PermissionCheck::ByResolver(permissions) = &file.permissions
                     && ((read_allowed && !context.can_read(permissions))
@@ -554,7 +770,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                         context,
                         self.backend.root(),
                         &parent_components,
-                        #[cfg(debug_assertions)]
                         &parent_components,
                     )
                     .map_err(|error| match error {
@@ -570,7 +785,14 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                         WalkError::Io => OpenError::Io,
                         WalkError::PathError(error) => error.into(),
                     })?;
-                let file = self.backend.create_file_at(parent, name, mode)?;
+                let file = self.backend.create_file_at(
+                    parent,
+                    name,
+                    CreationMetadata {
+                        mode,
+                        owner: context.acting_user(),
+                    },
+                )?;
                 let seek_behavior = self.backend.seek_behavior(&file);
                 Ok(insert(Handle::File(file), seek_behavior))
             }
@@ -581,7 +803,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         }
     }
 
-    fn close(&self, fd: &TypedFd<Self>) -> Result<(), CloseError> {
+    /// Close the file at `fd`.
+    ///
+    /// Future operations on the `fd` will start to return `ClosedFd` errors.
+    pub fn close(&self, fd: &TypedFd<Self>) -> Result<(), CloseError> {
         let mut dt = self.litebox.descriptor_table_mut();
         let removed = dt.remove(fd);
         drop(dt);
@@ -591,7 +816,16 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         Ok(())
     }
 
-    fn read(
+    /// Read from a file descriptor at `offset` into a buffer
+    ///
+    /// If `offset` is None, the read will start at the current file offset and update the file
+    /// offset to the end of the read.
+    /// If `offset` is Some, the file offset is not changed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the updated file offset would overflow `usize`.
+    pub fn read(
         &self,
         fd: &TypedFd<Self>,
         buf: &mut [u8],
@@ -603,6 +837,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             .entry_handle(fd)
             .ok_or(ReadError::ClosedFd)?;
         let mut entry = entry.get_entry_mut();
+        if entry.entry.path_only {
+            return Err(ReadError::NotForReading);
+        }
         // XXX(jayb): This over-holds the descriptor-entry lock across backend I/O. We need a
         // smaller per-open-file-description primitive for position/append serialization, so the
         // descriptor entry can be unlocked before potentially blocking backend calls.
@@ -613,10 +850,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         let seek_behavior = entry.entry.seek_behavior;
         if !entry.entry.read_allowed {
             return Err(ReadError::NotForReading);
-        }
-        if entry.entry.path_only {
-            // TODO(jayb): Add an error variant for operations not permitted on O_PATH fds.
-            unimplemented!("read from O_PATH fd")
         }
 
         let read_offset = match seek_behavior {
@@ -630,7 +863,16 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         Ok(read)
     }
 
-    fn write(
+    /// Write from a buffer to a file descriptor at `offset`
+    ///
+    /// If `offset` is None, the write will start at the current file offset and update the file
+    /// offset to the end of the write.
+    /// If `offset` is Some, the file offset is not changed.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the updated file offset would overflow `usize`.
+    pub fn write(
         &self,
         fd: &TypedFd<Self>,
         buf: &[u8],
@@ -642,6 +884,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             .entry_handle(fd)
             .ok_or(WriteError::ClosedFd)?;
         let mut entry = entry.get_entry_mut();
+        if entry.entry.path_only {
+            return Err(WriteError::NotForWriting);
+        }
         // XXX(jayb): This over-holds the descriptor-entry lock across backend I/O. We need a
         // smaller per-open-file-description primitive for position/append serialization, so the
         // descriptor entry can be unlocked before potentially blocking backend calls.
@@ -652,10 +897,6 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         let seek_behavior = entry.entry.seek_behavior;
         if !entry.entry.write_allowed {
             return Err(WriteError::NotForWriting);
-        }
-        if entry.entry.path_only {
-            // TODO(jayb): Add an error variant for operations not permitted on O_PATH fds.
-            unimplemented!("write to O_PATH fd")
         }
 
         let write_offset = match seek_behavior {
@@ -675,7 +916,10 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         Ok(written)
     }
 
-    fn seek(
+    /// Reposition read/write file offset, by changing it to `offset` relative to `whence`.
+    ///
+    /// Returns the resulting offset (in bytes from start of file) on success.
+    pub fn seek(
         &self,
         fd: &TypedFd<Self>,
         offset: isize,
@@ -692,8 +936,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             Handle::Dir(_) => return Err(SeekError::NotAFile),
         };
         if entry.entry.path_only {
-            // TODO(jayb): Add an error variant for operations not permitted on O_PATH fds.
-            unimplemented!("seek on O_PATH fd")
+            return Err(SeekError::NotOpenForSeeking);
         }
 
         match entry.entry.seek_behavior {
@@ -724,7 +967,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         }
     }
 
-    fn truncate(
+    /// Truncate the file to the specified length.
+    ///
+    /// If shorter than existing size, extra data is lost. If longer than existing size, resize by
+    /// adding `\0`s.
+    ///
+    /// If `reset_offset` is true, the offset is reset to zero; otherwise, it remains unchanged.
+    pub fn truncate(
         &self,
         fd: &TypedFd<Self>,
         length: usize,
@@ -740,12 +989,11 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             Handle::File(file) => file,
             Handle::Dir(_) => return Err(TruncateError::IsDirectory),
         };
+        if entry.entry.path_only {
+            return Err(TruncateError::NotOpenForWriting);
+        }
         if !entry.entry.write_allowed {
             return Err(TruncateError::NotForWriting);
-        }
-        if entry.entry.path_only {
-            // TODO(jayb): Add an error variant for operations not permitted on O_PATH fds.
-            unimplemented!("truncate O_PATH fd")
         }
 
         self.backend.truncate(file, length)?;
@@ -755,40 +1003,65 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         Ok(())
     }
 
-    fn chmod(&self, path: impl Arg, mode: Mode) -> Result<(), ChmodError> {
-        let context = self.context_pre_context_management_changes();
-        let path = context.resolve(path)?;
+    fn may_change_metadata(context: &Context, permissions: &PermissionCheck) -> bool {
+        let PermissionCheck::ByResolver(permissions) = permissions else {
+            return true;
+        };
+        let acting = context.acting_user();
+        acting.user == UserInfo::ROOT.user || acting.user == permissions.owner.user
+    }
+
+    /// Change the permissions of a file
+    pub fn chmod(&self, context: &Context, path: &str, mode: Mode) -> Result<(), ChmodError> {
+        let path = self
+            .resolve_following_symlinks(context, path)
+            .map_err(|error| match error {
+                WalkError::Io => ChmodError::Io,
+                WalkError::PathError(error) => error.into(),
+            })?;
         let handle = self
             .path_handle(context, &path)
             .map_err(|error| match error {
                 WalkError::Io => ChmodError::Io,
                 WalkError::PathError(error) => error.into(),
             })?;
-        self.backend.chmod(handle.as_ref(), mode)
+        if !Self::may_change_metadata(context, &handle.permissions) {
+            return Err(ChmodError::NotTheOwner);
+        }
+        self.backend.chmod(handle.item.as_ref(), mode)
     }
 
-    fn chown(
+    /// Change the owner of a file
+    pub fn chown(
         &self,
-        path: impl Arg,
+        context: &Context,
+        path: &str,
         user: Option<u16>,
         group: Option<u16>,
     ) -> Result<(), ChownError> {
-        let context = self.context_pre_context_management_changes();
-        let path = context.resolve(path)?;
+        let path = self
+            .resolve_following_symlinks(context, path)
+            .map_err(|error| match error {
+                WalkError::Io => ChownError::Io,
+                WalkError::PathError(error) => error.into(),
+            })?;
         let handle = self
             .path_handle(context, &path)
             .map_err(|error| match error {
                 WalkError::Io => ChownError::Io,
                 WalkError::PathError(error) => error.into(),
             })?;
-        self.backend.chown(handle.as_ref(), user, group)
+        if !Self::may_change_metadata(context, &handle.permissions) {
+            return Err(ChownError::NotTheOwner);
+        }
+        self.backend.chown(handle.item.as_ref(), user, group)
     }
 
-    fn unlink(&self, path: impl Arg) -> Result<(), UnlinkError> {
-        let context = self.context_pre_context_management_changes();
-        let path = context.resolve(path)?;
+    /// Unlink a file
+    pub fn unlink(&self, context: &Context, path: &str) -> Result<(), UnlinkError> {
+        let trailing_slash = path.ends_with('/');
         let Some((parent, name)) =
-            self.parent_dir_and_name(context, &path)
+            self.parent_dir_and_name(context, path)
                 .map_err(|error| match error {
                     WalkError::Io => UnlinkError::Io,
                     WalkError::PathError(error) => error.into(),
@@ -796,6 +1069,22 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         else {
             return Err(UnlinkError::IsADirectory);
         };
+        if matches!(name.as_str(), "." | "..") {
+            return Err(UnlinkError::IsADirectory);
+        }
+        if trailing_slash {
+            // Only a directory may be named with a trailing slash, and unlink cannot remove one.
+            return Err(
+                match self.backend.walk_directories(parent.handle, &[&name]) {
+                    Ok(outcome) if outcome.stop_reason == WalkStopReason::CompleteDirectory => {
+                        UnlinkError::IsADirectory
+                    }
+                    Ok(_) => PathError::ComponentNotADirectory.into(),
+                    Err(WalkError::Io) => UnlinkError::Io,
+                    Err(WalkError::PathError(error)) => error.into(),
+                },
+            );
+        }
         if !Self::can_change_entries_in_dir(context, &parent) {
             return Err(UnlinkError::NoWritePerms);
         }
@@ -805,14 +1094,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                 WalkError::Io => UnlinkError::Io,
                 WalkError::PathError(error) => error.into(),
             })?;
-        self.backend.unlink_at(parent, name)
+        self.backend.unlink_at(parent, &name)
     }
 
-    fn mkdir(&self, path: impl Arg, mode: Mode) -> Result<(), MkdirError> {
-        let context = self.context_pre_context_management_changes();
-        let path = context.resolve(path)?;
+    /// Create a new directory
+    pub fn mkdir(&self, context: &Context, path: &str, mode: Mode) -> Result<(), MkdirError> {
         let Some((parent, name)) =
-            self.parent_dir_and_name(context, &path)
+            self.parent_dir_and_name(context, path)
                 .map_err(|error| match error {
                     WalkError::Io => MkdirError::Io,
                     WalkError::PathError(error) => error.into(),
@@ -820,6 +1108,9 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         else {
             return Err(MkdirError::AlreadyExists);
         };
+        if matches!(name.as_str(), "." | "..") {
+            return Err(MkdirError::AlreadyExists);
+        }
         if !Self::can_change_entries_in_dir(context, &parent) {
             return Err(MkdirError::NoWritePerms);
         }
@@ -829,14 +1120,22 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                 WalkError::Io => MkdirError::Io,
                 WalkError::PathError(error) => error.into(),
             })?;
-        self.backend.mkdir_at(parent, name, mode).map(|_| ())
+        self.backend
+            .mkdir_at(
+                parent,
+                &name,
+                CreationMetadata {
+                    mode,
+                    owner: context.acting_user(),
+                },
+            )
+            .map(|_| ())
     }
 
-    fn rmdir(&self, path: impl Arg) -> Result<(), RmdirError> {
-        let context = self.context_pre_context_management_changes();
-        let path = context.resolve(path)?;
+    /// Remove a directory
+    pub fn rmdir(&self, context: &Context, path: &str) -> Result<(), RmdirError> {
         let Some((parent, name)) =
-            self.parent_dir_and_name(context, &path)
+            self.parent_dir_and_name(context, path)
                 .map_err(|error| match error {
                     WalkError::Io => RmdirError::Io,
                     WalkError::PathError(error) => error.into(),
@@ -844,6 +1143,11 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         else {
             return Err(RmdirError::Busy);
         };
+        match name.as_str() {
+            "." => return Err(PathError::InvalidPathname.into()),
+            ".." => return Err(RmdirError::NotEmpty),
+            _ => {}
+        }
         if !Self::can_change_entries_in_dir(context, &parent) {
             return Err(RmdirError::NoWritePerms);
         }
@@ -853,10 +1157,13 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
                 WalkError::Io => RmdirError::Io,
                 WalkError::PathError(error) => error.into(),
             })?;
-        self.backend.rmdir_at(parent, name)
+        self.backend.rmdir_at(parent, &name)
     }
 
-    fn read_dir(&self, fd: &TypedFd<Self>) -> Result<Vec<super::DirEntry>, ReadDirError> {
+    /// Read directory entries from a directory file descriptor.
+    ///
+    /// Returns a list of file/directory names (explicitly _not_ including `.` or `..`).
+    pub fn read_dir(&self, fd: &TypedFd<Self>) -> Result<Vec<super::DirEntry>, ReadDirError> {
         let entry = self
             .litebox
             .descriptor_table()
@@ -864,8 +1171,7 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
             .ok_or(ReadDirError::ClosedFd)?;
         let entry = entry.get_entry();
         if entry.entry.path_only {
-            // TODO(jayb): Add an error variant for operations not permitted on O_PATH fds.
-            unimplemented!("read_dir on O_PATH fd")
+            return Err(ReadDirError::NotOpenForReading);
         }
         let dir = match &entry.entry.handle {
             Handle::File(_) => return Err(ReadDirError::NotADirectory),
@@ -888,9 +1194,26 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         Ok(entries)
     }
 
-    fn file_status(&self, path: impl Arg) -> Result<super::FileStatus, FileStatusError> {
+    /// Obtain the status of a file/directory/... on the file-system.
+    ///
+    /// If `follow_symlinks` is false, a final symbolic link is described itself.
+    #[expect(
+        clippy::missing_panics_doc,
+        reason = "`CloseError` is uninhabited, so the internal close cannot fail"
+    )]
+    pub fn file_status(
+        &self,
+        context: &Context,
+        path: &str,
+        follow_symlinks: bool,
+    ) -> Result<super::FileStatus, FileStatusError> {
+        let flags = if follow_symlinks {
+            OFlags::PATH
+        } else {
+            OFlags::PATH | OFlags::NOFOLLOW
+        };
         let fd = self
-            .open(path, OFlags::PATH, Mode::empty())
+            .open(context, path, flags, Mode::empty())
             .map_err(|error| match error {
                 OpenError::PathError(error) => error.into(),
                 OpenError::Io
@@ -905,7 +1228,8 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         status
     }
 
-    fn fd_file_status(&self, fd: &TypedFd<Self>) -> Result<super::FileStatus, FileStatusError> {
+    /// Equivalent to [`Self::file_status`], but on an open `fd` instead.
+    pub fn fd_file_status(&self, fd: &TypedFd<Self>) -> Result<super::FileStatus, FileStatusError> {
         let entry = self
             .litebox
             .descriptor_table()
@@ -915,9 +1239,18 @@ impl<Platform: sync::RawSyncPrimitivesProvider, Backend: super::backend::Backend
         self.backend.status(entry.entry.handle.as_ref())
     }
 
-    fn get_static_backing_data(&self, fd: &TypedFd<Self>) -> Option<&'static [u8]> {
+    /// Get static backing data for a file, if available and supported.
+    ///
+    /// This method returns the (entire) underlying static byte slice if the file's contents are
+    /// backed by borrowed static data (e.g., set up via [`super::in_mem::InitialNode::File`]).
+    ///
+    /// Returns `None` if no static backing data is available/supported.
+    pub fn get_static_backing_data(&self, fd: &TypedFd<Self>) -> Option<&'static [u8]> {
         let entry = self.litebox.descriptor_table().entry_handle(fd)?;
         let entry = entry.get_entry();
+        if entry.entry.path_only || !entry.entry.read_allowed {
+            return None;
+        }
         match &entry.entry.handle {
             Handle::File(file) => self.backend.get_static_backing_data(file),
             Handle::Dir(_) => None,

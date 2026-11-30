@@ -3,19 +3,22 @@
 
 //! This module manages the stack layout for TA (stack and `UteeParams`).
 
-use litebox::{
-    mm::linux::CreatePagesFlags,
-    platform::{RawConstPointer, RawMutPointer},
-};
+use litebox::platform::{RawConstPointer, RawMutPointer};
+use litebox_common_linux::vmem::CreatePagesFlags;
 use litebox_common_optee::{LdelfArg, TeeParamType, UteeParamOwned, UteeParams};
 use zerocopy::IntoBytes;
 
-use crate::{Platform, UserMutPtr};
+use crate::{TaParamLayout, UserMutPtr, msg_handler::ShmInfo};
 
 #[inline]
 fn align_down(addr: usize, align: usize) -> usize {
     debug_assert!(align.is_power_of_two());
     addr & !(align - 1)
+}
+
+/// Offset of `UteeParams` in a `len`-byte TA stack: it sits at the top of the stack.
+const fn params_offset(len: usize) -> usize {
+    len - core::mem::size_of::<UteeParams>()
 }
 
 /// the user stack for OP-TEE TAs. Unlike Linux/libc, OP-TEE TAs do not assume
@@ -49,9 +52,9 @@ fn align_down(addr: usize, align: usize) -> usize {
 /// - rcx: command ID
 ///
 /// NOTE: The above layout diagram is for 64-bit processes.
-pub struct TaStack {
+pub struct TaStack<Platform: crate::OpteeShimPlatform> {
     /// The top of the stack (base address)
-    stack_top: UserMutPtr<u8>,
+    stack_top: UserMutPtr<Platform, u8>,
     /// The length of the stack
     len: usize,
     /// The current position of the stack pointer
@@ -64,14 +67,14 @@ pub struct TaStack {
     ldelf_arg_pos: Option<usize>,
 }
 
-impl TaStack {
+impl<Platform: crate::OpteeShimPlatform> TaStack<Platform> {
     /// Stack alignment required by libc ABI (not for TAs but for compatibility)
     const STACK_ALIGNMENT: usize = 16;
 
     /// Create a new stack for the user process.
     ///
     /// `stack_top` and `len` must be aligned to [`Self::STACK_ALIGNMENT`]
-    pub(super) fn new(stack_top: UserMutPtr<u8>, len: usize) -> Option<Self> {
+    pub(super) fn new(stack_top: UserMutPtr<Platform, u8>, len: usize) -> Option<Self> {
         if !stack_top.as_usize().is_multiple_of(Self::STACK_ALIGNMENT)
             || !len.is_multiple_of(Self::STACK_ALIGNMENT)
         {
@@ -80,7 +83,7 @@ impl TaStack {
         Some(Self {
             stack_top,
             len,
-            pos: len - core::mem::size_of::<UteeParams>(),
+            pos: params_offset(len),
             params: UteeParams::new(),
             num_params: 0,
             ldelf_arg_pos: None,
@@ -94,11 +97,6 @@ impl TaStack {
 
     pub(crate) fn get_stack_base(&self) -> usize {
         self.stack_top.as_usize()
-    }
-
-    /// Get the address of `UteeParams` on the stack.
-    pub(crate) fn get_params_address(&self) -> usize {
-        self.stack_top.as_usize() + self.len - core::mem::size_of::<UteeParams>()
     }
 
     /// Get the address of `LdelfArg` on the stack.
@@ -129,7 +127,7 @@ impl TaStack {
     /// The trailing `UteeParams` slot is left untouched here because
     /// `set_utee_params` overwrites it in full.
     fn scrub(&mut self) -> Option<()> {
-        use litebox::mm::linux::PAGE_SIZE;
+        use litebox_common_optee::PAGE_SIZE;
         const ZERO_CHUNK: [u8; PAGE_SIZE] = [0; PAGE_SIZE];
 
         for offset in (0..self.pos).step_by(ZERO_CHUNK.len()) {
@@ -185,52 +183,92 @@ impl TaStack {
         param_type: TeeParamType,
         bytes: Option<&[u8]>,
         len: usize,
-    ) -> Option<()> {
+    ) -> Option<usize> {
         if self.num_params >= UteeParams::TEE_NUM_PARAMS {
             return None;
         }
         match param_type {
             TeeParamType::MemrefInput | TeeParamType::MemrefInout => {
-                let bytes = bytes?;
+                let bytes = bytes.unwrap_or(&[]);
                 if len > bytes.len() {
                     self.pos = self.pos.checked_sub(len - bytes.len())?;
                 }
                 self.push_bytes(bytes)?;
-                self.params
-                    .set_values(self.num_params, self.get_cur_stack_top() as u64, len as u64)
-                    .ok()?;
             }
-            TeeParamType::MemrefOutput => {
-                self.pos = self.pos.checked_sub(len)?;
-                self.params
-                    .set_values(self.num_params, self.get_cur_stack_top() as u64, len as u64)
-                    .ok()?;
-            }
-            _ => {
-                return None;
-            }
+            TeeParamType::MemrefOutput => self.pos = self.pos.checked_sub(len)?,
+            _ => return None,
         }
+        let address = self.get_cur_stack_top();
+        self.params
+            .set_values(self.num_params, address as u64, len as u64)
+            .ok()?;
+        self.params.set_type(self.num_params, param_type).ok()?;
+        self.num_params += 1;
+        Some(address)
+    }
+
+    fn push_param_null_memref(&mut self, param: &UteeParamOwned) -> Option<()> {
+        let param_type = match param {
+            UteeParamOwned::MemrefInput { .. } => TeeParamType::MemrefInput,
+            UteeParamOwned::MemrefOutput { .. } => TeeParamType::MemrefOutput,
+            UteeParamOwned::MemrefInout { .. } => TeeParamType::MemrefInout,
+            _ => return None,
+        };
+        self.params.set_values(self.num_params, 0, 0).ok()?;
         self.params.set_type(self.num_params, param_type).ok()?;
         self.num_params += 1;
         Some(())
     }
 
+    fn push_param_memref_from_shm<const ALIGN: usize>(
+        &mut self,
+        platform: &Platform,
+        param_type: TeeParamType,
+        shm_info: &ShmInfo<ALIGN>,
+        len: usize,
+    ) -> Option<usize>
+    where
+        Platform: litebox::mm::vmap::VmapManager<ALIGN>,
+    {
+        let address = self.push_param_memref(param_type, None, len)?;
+        shm_info
+            .copy_to_user(
+                platform,
+                UserMutPtr::<Platform, u8>::from_usize(address),
+                len,
+            )
+            .ok()?;
+        Some(address)
+    }
+
     /// Set `UteeParams` on the stack.
     fn set_utee_params(&mut self) -> Option<()> {
-        let size = core::mem::size_of::<UteeParams>();
         self.stack_top
-            .copy_from_slice(self.len - size, self.params.as_bytes())?;
+            .copy_from_slice(params_offset(self.len), self.params.as_bytes())?;
         Some(())
     }
 
-    pub(crate) fn init(&mut self, platform: &Platform, params: &[UteeParamOwned]) -> Option<()> {
+    pub(crate) fn init<const ALIGN: usize>(
+        &mut self,
+        platform: &Platform,
+        params: &[UteeParamOwned],
+        shm_info: &[Option<ShmInfo<ALIGN>>],
+    ) -> Option<TaParamLayout>
+    where
+        Platform: litebox::mm::vmap::VmapManager<ALIGN>,
+    {
         if params.len() > UteeParams::TEE_NUM_PARAMS {
             return None;
         }
 
         self.scrub()?;
 
-        for param in params {
+        let mut memref_buffers = [None; UteeParams::TEE_NUM_PARAMS];
+        for (index, param) in params.iter().enumerate() {
+            if matches!(shm_info.get(index), Some(Some(shm)) if shm.is_null_memref()) {
+                self.push_param_null_memref(param)?;
+                continue;
+            }
             match param {
                 UteeParamOwned::ValueInput { value_a, value_b } => {
                     self.push_param_values(TeeParamType::ValueInput, Some((*value_a, *value_b)))?;
@@ -242,13 +280,41 @@ impl TaStack {
                     self.push_param_values(TeeParamType::ValueInout, Some((*value_a, *value_b)))?;
                 }
                 UteeParamOwned::MemrefInput { data } => {
-                    self.push_param_memref(TeeParamType::MemrefInput, Some(data), data.len())?;
+                    if let Some(shm_info) = shm_info.get(index).and_then(Option::as_ref) {
+                        let len = shm_info.len();
+                        self.push_param_memref_from_shm(
+                            platform,
+                            TeeParamType::MemrefInput,
+                            shm_info,
+                            len,
+                        )?;
+                    } else {
+                        let data = data.as_deref()?;
+                        self.push_param_memref(TeeParamType::MemrefInput, Some(data), data.len())?;
+                    }
                 }
                 UteeParamOwned::MemrefInout { data, buffer_size } => {
-                    self.push_param_memref(TeeParamType::MemrefInout, Some(data), *buffer_size)?;
+                    let address =
+                        if let Some(shm_info) = shm_info.get(index).and_then(Option::as_ref) {
+                            self.push_param_memref_from_shm(
+                                platform,
+                                TeeParamType::MemrefInout,
+                                shm_info,
+                                *buffer_size,
+                            )?
+                        } else {
+                            self.push_param_memref(
+                                TeeParamType::MemrefInout,
+                                Some(data.as_deref()?),
+                                *buffer_size,
+                            )?
+                        };
+                    memref_buffers[index] = Some((address, *buffer_size));
                 }
                 UteeParamOwned::MemrefOutput { buffer_size } => {
-                    self.push_param_memref(TeeParamType::MemrefOutput, None, *buffer_size)?;
+                    let address =
+                        self.push_param_memref(TeeParamType::MemrefOutput, None, *buffer_size)?;
+                    memref_buffers[index] = Some((address, *buffer_size));
                 }
                 UteeParamOwned::None => self.push_param_none()?,
             }
@@ -269,7 +335,10 @@ impl TaStack {
             self.pos % Self::STACK_ALIGNMENT,
             core::mem::size_of::<usize>()
         );
-        Some(())
+        Some(TaParamLayout {
+            params_address: self.stack_top.as_usize() + params_offset(self.len),
+            memref_buffers,
+        })
     }
 
     pub(crate) fn init_with_ldelf_arg(&mut self, ldelf_arg: &LdelfArg) -> Option<()> {
@@ -289,21 +358,24 @@ impl TaStack {
 /// # Safety
 /// The caller must ensure that `sp` is a valid stack pointer and is not currently used.
 /// Normally, `sp` should be the return value of this function's previous call (with `None`).
-pub(crate) fn allocate_stack(task: &crate::Task, stack_base: Option<usize>) -> Option<TaStack> {
+pub(crate) fn allocate_stack<Platform: crate::OpteeShimPlatform>(
+    task: &crate::Task<Platform>,
+    stack_base: Option<usize>,
+) -> Option<TaStack<Platform>> {
     let sp = if let Some(stack_base) = stack_base {
-        UserMutPtr::from_usize(stack_base)
+        UserMutPtr::<Platform, _>::from_usize(stack_base)
     } else {
-        let length = litebox::mm::linux::NonZeroPageSize::new(super::DEFAULT_STACK_SIZE)
+        let length = litebox::mm::page::NonZeroPageSize::new(super::DEFAULT_STACK_SIZE)
             .expect("DEFAULT_STACK_SIZE is not page-aligned");
         unsafe {
             task.global
-                .pm
+                .mm
                 .create_stack_pages(
                     None,
                     length,
                     // Pre-populate: stack initialization runs before run_thread_arch
                     // sets up the kernel-mode demand paging infrastructure.
-                    CreatePagesFlags::POPULATE_PAGES_IMMEDIATELY,
+                    CreatePagesFlags::TOP_DOWN | CreatePagesFlags::POPULATE_PAGES_IMMEDIATELY,
                 )
                 .ok()?
         }

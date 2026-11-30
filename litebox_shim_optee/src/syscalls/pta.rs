@@ -4,19 +4,17 @@
 //! Implementation of pseudo TAs (PTAs) which export system services as
 //! the functions of built-in TAs.
 
-use crate::syscalls::Cleanup;
-use crate::{Task, UserConstPtr, UserMutPtr};
+use crate::msg_handler::{ParamOutputs, ShmInfo, TaRequestInfo, client_pta_params, write_back};
+use crate::{Task, UserConstPtr, UserMutPtr, idk::IdksPta, syscalls::Cleanup};
 use alloc::vec;
 use alloc::vec::Vec;
 use hmac::{Hmac, Mac};
-use litebox::mm::linux::PAGE_SIZE;
-use litebox::platform::{
-    DerivedKeyError, DerivedKeyProvider, KDFParams, RawConstPointer as _, RawMutPointer as _,
-};
+use litebox::platform::{DerivedKeyError, KDFParams, RawConstPointer as _, RawMutPointer as _};
 use litebox::utils::TruncateExt;
+use litebox_common_optee::PAGE_SIZE;
 use litebox_common_optee::{
-    HUK_SUBKEY_MAX_LEN, HukSubkeyUsage, LdelfMapFlags, TaFlags, TeeParamType, TeeResult, TeeUuid,
-    UteeParams,
+    HUK_SUBKEY_MAX_LEN, HukSubkeyUsage, LdelfMapFlags, OpteeMsgArgs, OpteeSmcReturnCode, TaFlags,
+    TeeOrigin, TeeParamType, TeeResult, TeeUuid, UteeParams,
 };
 use num_enum::TryFromPrimitive;
 use sha2::Sha256;
@@ -30,12 +28,14 @@ struct SystemPta;
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub(crate) enum PseudoTa {
     System,
+    Idks,
 }
 
 impl PseudoTa {
     pub(crate) fn from_uuid(uuid: &TeeUuid) -> Option<Self> {
         match *uuid {
             SystemPta::UUID => Some(Self::System),
+            IdksPta::UUID => Some(Self::Idks),
             _ => None,
         }
     }
@@ -44,46 +44,149 @@ impl PseudoTa {
     fn open_session(self, params: &UteeParams) -> Result<u32, TeeResult> {
         match self {
             Self::System => SystemPta::open_session(params),
+            Self::Idks => IdksPta::open_session(params),
         }
     }
 
-    pub(crate) fn invoke_command(
+    pub(crate) fn invoke_command<Platform: crate::OpteeShimPlatform>(
         self,
-        task: &Task,
+        task: &Task<Platform>,
         cmd_id: u32,
         params: &mut UteeParams,
     ) -> Result<Cleanup, TeeResult> {
         let _busy = task.try_set_busy(self)?;
         match self {
             Self::System => SystemPta::invoke_command(task, cmd_id, params),
+            Self::Idks => IdksPta::invoke_command(task, cmd_id, params),
         }
     }
 
-    fn close_session(self, task: &Task, session_id: u32) {
+    fn close_session<Platform: crate::OpteeShimPlatform>(
+        self,
+        task: &Task<Platform>,
+        session_id: u32,
+    ) {
         match self {
             Self::System => SystemPta::close_session(task, session_id),
+            Self::Idks => IdksPta::close_session(task, session_id),
         }
     }
 
     fn flags(self) -> TaFlags {
         match self {
             Self::System => SystemPta::FLAGS,
+            Self::Idks => IdksPta::FLAGS,
         }
     }
 }
 
-const PTA_DEFAULT_FLAGS: TaFlags = TaFlags::SINGLE_INSTANCE
+/// PTAs reachable by normal-world clients via OP-TEE messages.
+///
+/// A separate registry from `PseudoTa`: a PTA is reachable only by the
+/// callers it is registered for. These update `UteeParams` in place and
+/// write memref outputs directly into the client's shared memory.
+///
+/// Assumptions: all are stateless, and none has an open-session hook. So
+/// sessions are not tracked: every session to a PTA shares one fixed session
+/// ID that `SessionIdPool` never allocates, and closing is a no-op.
+#[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
+pub enum ClientPta {
+    Device,
+}
+
+impl ClientPta {
+    pub fn from_uuid(uuid: &TeeUuid) -> Option<Self> {
+        match *uuid {
+            DevicePta::UUID => Some(Self::Device),
+            _ => None,
+        }
+    }
+
+    pub fn from_session_id(session_id: u32) -> Option<Self> {
+        match session_id {
+            DevicePta::SESSION_ID => Some(Self::Device),
+            _ => None,
+        }
+    }
+
+    /// Fill `msg_args` with the reply to an `OpenSession`.
+    pub fn open_session(self, msg_args: &mut OpteeMsgArgs) {
+        msg_args.session = match self {
+            Self::Device => DevicePta::SESSION_ID,
+        };
+        msg_args.ret = TeeResult::Success;
+        msg_args.ret_origin = TeeOrigin::TrustedApp;
+    }
+
+    /// Run an `InvokeCommand` and fill `msg_args` with the reply. Memref
+    /// outputs are written directly into the client's shared memory.
+    ///
+    /// # Errors
+    ///
+    /// Fails if shared memory cannot be written or the outputs cannot be written back
+    /// (see [`update_optee_msg_args`](crate::msg_handler::update_optee_msg_args)).
+    pub fn invoke_command<Platform: crate::OpteeShimPlatform>(
+        self,
+        platform: &Platform,
+        ta_req_info: &TaRequestInfo<PAGE_SIZE>,
+        msg_args: &mut OpteeMsgArgs,
+    ) -> Result<(), OpteeSmcReturnCode> {
+        let mut params = client_pta_params(ta_req_info);
+        let result = match self {
+            Self::Device => DevicePta::invoke_command(
+                platform,
+                ta_req_info.cmd_id,
+                &mut params,
+                &ta_req_info.shm_info,
+            )?,
+        };
+        write_back(
+            platform,
+            result,
+            TeeOrigin::TrustedApp,
+            None,
+            Some(ParamOutputs::ClientPta {
+                request: ta_req_info,
+                params: &params,
+            }),
+            msg_args,
+        )
+    }
+
+    /// Fill `msg_args` with the reply to a `CloseSession`; sessions are not
+    /// tracked, so there is nothing to close.
+    pub fn close_session(self, msg_args: &mut OpteeMsgArgs) {
+        msg_args.ret = TeeResult::Success;
+        msg_args.ret_origin = TeeOrigin::Tee;
+    }
+}
+
+pub(crate) const PTA_DEFAULT_FLAGS: TaFlags = TaFlags::SINGLE_INSTANCE
     .union(TaFlags::MULTI_SESSION)
     .union(TaFlags::INSTANCE_KEEP_ALIVE);
 
 const MAX_PTA_SESSIONS_PER_TASK: usize = 100;
 
-struct PtaBusyGuard<'a> {
-    task: &'a Task,
+pub(crate) fn open_default_pta_session(params: &UteeParams) -> Result<u32, TeeResult> {
+    if !params.has_types([
+        TeeParamType::None,
+        TeeParamType::None,
+        TeeParamType::None,
+        TeeParamType::None,
+    ]) {
+        return Err(TeeResult::BadParameters);
+    }
+
+    crate::SessionIdPool::allocate().ok_or(TeeResult::Busy)
+}
+
+struct PtaBusyGuard<'a, Platform: crate::OpteeShimPlatform> {
+    task: &'a Task<Platform>,
     pta: PseudoTa,
 }
 
-impl Drop for PtaBusyGuard<'_> {
+impl<Platform: crate::OpteeShimPlatform> Drop for PtaBusyGuard<'_, Platform> {
     fn drop(&mut self) {
         self.task.global.pta_busy.lock().remove(&self.pta);
     }
@@ -133,14 +236,14 @@ enum PtaSystemCommandId {
 
 type HmacSha256 = Hmac<Sha256>;
 
-impl Task {
+impl<Platform: crate::OpteeShimPlatform> Task<Platform> {
     /// Try to mark a non-concurrent PTA as busy, returning a guard that clears
     /// the busy state on drop. This gates both session opening and command
     /// invocation.
     ///
     /// Returns `Ok(None)` for PTAs flagged `TaFlags::CONCURRENT` (no gating).
     /// For a non-concurrent PTA that is busy, returns `Err(Busy)` immediately.
-    fn try_set_busy(&self, pta: PseudoTa) -> Result<Option<PtaBusyGuard<'_>>, TeeResult> {
+    fn try_set_busy(&self, pta: PseudoTa) -> Result<Option<PtaBusyGuard<'_, Platform>>, TeeResult> {
         if pta.flags().contains(TaFlags::CONCURRENT) {
             return Ok(None);
         }
@@ -221,27 +324,18 @@ impl SystemPta {
     };
 
     fn open_session(params: &UteeParams) -> Result<u32, TeeResult> {
-        if !params.has_types([
-            TeeParamType::None,
-            TeeParamType::None,
-            TeeParamType::None,
-            TeeParamType::None,
-        ]) {
-            return Err(TeeResult::BadParameters);
-        }
-
-        crate::SessionIdPool::allocate().ok_or(TeeResult::Busy)
+        open_default_pta_session(params)
     }
 
-    fn close_session(_task: &Task, _session_id: u32) {
+    fn close_session<Platform: crate::OpteeShimPlatform>(_task: &Task<Platform>, _session_id: u32) {
         // System PTA has no per-session state
     }
 
     /// Handle a command of the system PTA.
     ///
     /// See `Cleanup` for the returned rollback; most commands have no cleanup.
-    fn invoke_command(
-        task: &Task,
+    fn invoke_command<Platform: crate::OpteeShimPlatform>(
+        task: &Task<Platform>,
         cmd_id: u32,
         params: &mut UteeParams,
     ) -> Result<Cleanup, TeeResult> {
@@ -264,7 +358,10 @@ impl SystemPta {
     ///
     /// This follows the OP-TEE `system_derive_ta_unique_key` implementation from
     /// `core/pta/system.c`.
-    fn derive_ta_unique_key(task: &Task, params: &UteeParams) -> Result<(), TeeResult> {
+    fn derive_ta_unique_key<Platform: crate::OpteeShimPlatform>(
+        task: &Task<Platform>,
+        params: &UteeParams,
+    ) -> Result<(), TeeResult> {
         use TeeParamType::{MemrefInput, MemrefOutput, None};
 
         if !params.has_types([MemrefInput, MemrefOutput, None, None]) {
@@ -294,7 +391,7 @@ impl SystemPta {
         let extra_data = if extra_data_size == 0 {
             Vec::new().into_boxed_slice()
         } else {
-            let extra_data_ptr = UserConstPtr::<u8>::from_usize(extra_data_addr.trunc());
+            let extra_data_ptr = UserConstPtr::<Platform, u8>::from_usize(extra_data_addr.trunc());
             extra_data_ptr
                 .to_owned_slice(extra_data_size)
                 .ok_or(TeeResult::BadParameters)?
@@ -303,7 +400,7 @@ impl SystemPta {
         // Unlike OP-TEE OS, `UserMutPtr` (and `UserConstPtr`) in LiteBox ensure this
         // pointer can never be used to access normal-world memory. That is, we don't
         // need extra security check for detecting key leakage here.
-        let subkey_ptr = UserMutPtr::<u8>::from_usize(subkey_addr.trunc());
+        let subkey_ptr = UserMutPtr::<Platform, u8>::from_usize(subkey_addr.trunc());
 
         // subkey = KDF(huk, usage || ta_uuid || extra_data)
         let ta_uuid_bytes = task.ta_app_id.to_le_bytes();
@@ -324,8 +421,8 @@ impl SystemPta {
     /// Derive a subkey using HUK and constant data.
     ///
     /// This follows the OP-TEE `huk_subkey_derive` interface from `core/kernel/huk_subkey.c`.
-    fn huk_subkey_derive(
-        task: &Task,
+    fn huk_subkey_derive<Platform: crate::OpteeShimPlatform>(
+        task: &Task<Platform>,
         usage: HukSubkeyUsage,
         const_data: &[&[u8]],
         subkey: &mut [u8],
@@ -352,14 +449,19 @@ impl SystemPta {
             .derive_key(Some(huk_subkey_derive_inner), kdf_params)
             .map_err(|err| match err {
                 DerivedKeyError::ShimKDFRequired
-                | DerivedKeyError::UnsupportedRebootPersistentKey => TeeResult::NotSupported,
+                | DerivedKeyError::UnsupportedRebootPersistentKey
+                | DerivedKeyError::UnsupportedPerBootKey
+                | DerivedKeyError::KeyUnavailable => TeeResult::NotSupported,
                 DerivedKeyError::ShimKDFError(err) => err,
             })?;
 
         Ok(())
     }
 
-    fn map_zi(task: &Task, params: &mut UteeParams) -> Result<Cleanup, TeeResult> {
+    fn map_zi<Platform: crate::OpteeShimPlatform>(
+        task: &Task<Platform>,
+        params: &mut UteeParams,
+    ) -> Result<Cleanup, TeeResult> {
         use TeeParamType::{None, ValueInout, ValueInput};
 
         if !params.has_types([ValueInput, ValueInout, ValueInput, None]) {
@@ -402,7 +504,10 @@ impl SystemPta {
         Ok(cleanup)
     }
 
-    fn unmap(task: &Task, params: &UteeParams) -> Result<(), TeeResult> {
+    fn unmap<Platform: crate::OpteeShimPlatform>(
+        task: &Task<Platform>,
+        params: &UteeParams,
+    ) -> Result<(), TeeResult> {
         use TeeParamType::{None, ValueInput};
 
         if !params.has_types([ValueInput, ValueInput, None, None]) {
@@ -430,7 +535,7 @@ impl SystemPta {
             .checked_next_multiple_of(PAGE_SIZE)
             .ok_or(TeeResult::BadParameters)?;
 
-        task.sys_munmap(UserMutPtr::<u8>::from_usize(addr), size)
+        task.sys_munmap(UserMutPtr::<Platform, u8>::from_usize(addr), size)
             .map_err(|_| TeeResult::BadParameters)
     }
 }
@@ -451,4 +556,170 @@ fn huk_subkey_derive_inner(huk: &[u8], params: KDFParams<'_>) -> Result<(), TeeR
     params.output.copy_from_slice(&hmac_bytes[..subkey_len]);
     hmac_bytes.zeroize();
     Ok(())
+}
+
+/// Device enumeration PTA, following OP-TEE OS `core/pta/device.c`.
+///
+/// Called by the Linux driver (`__optee_enumerate_devices()`) with
+/// `TEE_LOGIN_PUBLIC`; Linux treats any open-session failure as "PTA absent",
+/// so opening must not be restricted.
+///
+/// Differences from OP-TEE OS:
+/// - Only embedded TAs are listed: no LiteBox PTA needs a Linux driver.
+/// - No persistent storage (neither `CFG_REE_FS` nor `CFG_RPMB_FS`):
+///   `TEE_STORAGE_PRIVATE` TAs are never enumerated and `GET_DEVICES_RPMB`
+///   returns an empty list.
+/// - UUIDs are sorted rather than in link order.
+struct DevicePta;
+
+/// `PTA_CMD_GET_DEVICES*` command ID from `optee_os/lib/libutee/include/pta_device.h`
+#[derive(Clone, Copy, TryFromPrimitive)]
+#[repr(u32)]
+enum PtaDeviceCommandId {
+    /// `PTA_CMD_GET_DEVICES`: before tee-supplicant runs.
+    Early = 0,
+    /// `PTA_CMD_GET_DEVICES_SUPP`: after tee-supplicant runs.
+    Supp = 1,
+    /// `PTA_CMD_GET_DEVICES_RPMB`: when RPMB is available.
+    Rpmb = 2,
+}
+
+const _: () = assert!(DevicePta::SESSION_ID > crate::SessionIdPool::MAX_SESSION_ID);
+
+/// A TA may carry at most one of these.
+const DEVICE_ENUM_MASK: TaFlags = TaFlags::DEVICE_ENUM
+    .union(TaFlags::DEVICE_ENUM_SUPP)
+    .union(TaFlags::DEVICE_ENUM_TEE_STORAGE_PRIVATE);
+
+impl DevicePta {
+    /// Reserved: `SessionIdPool` never allocates it. OP-TEE treats 0 as invalid.
+    const SESSION_ID: u32 = u32::MAX;
+
+    /// 7011a688-ddde-4053-a5a9-7b3c4ddf13b8
+    const UUID: TeeUuid = TeeUuid {
+        time_low: 0x7011_a688,
+        time_mid: 0xddde,
+        time_hi_and_version: 0x4053,
+        clock_seq_and_node: [0xa5, 0xa9, 0x7b, 0x3c, 0x4d, 0xdf, 0x13, 0xb8],
+    };
+
+    fn invoke_command<Platform: crate::OpteeShimPlatform>(
+        platform: &Platform,
+        cmd_id: u32,
+        params: &mut UteeParams,
+        shm_info: &[Option<ShmInfo<PAGE_SIZE>>; UteeParams::TEE_NUM_PARAMS],
+    ) -> Result<TeeResult, OpteeSmcReturnCode> {
+        let Ok(cmd) = PtaDeviceCommandId::try_from(cmd_id) else {
+            return Ok(TeeResult::NotImplemented);
+        };
+        let rflags = match cmd {
+            PtaDeviceCommandId::Early => TaFlags::DEVICE_ENUM,
+            PtaDeviceCommandId::Supp => TaFlags::DEVICE_ENUM_SUPP,
+            PtaDeviceCommandId::Rpmb => TaFlags::empty(),
+        };
+
+        if !params.has_types([
+            TeeParamType::MemrefOutput,
+            TeeParamType::None,
+            TeeParamType::None,
+            TeeParamType::None,
+        ]) {
+            return Ok(TeeResult::BadParameters);
+        }
+        let Ok(Some((_, blen))) = params.get_values(0) else {
+            return Ok(TeeResult::BadParameters);
+        };
+        let blen = usize::try_from(blen).map_err(|_| OpteeSmcReturnCode::EBadAddr)?;
+        // A NULL buffer has size 0, making the call a size query.
+        let Some(out) = shm_info[0].as_ref().filter(|shm| shm.len() == blen) else {
+            return Ok(TeeResult::BadParameters);
+        };
+
+        let tas = crate::embedded_ta_uuid_map()
+            .inner
+            .read()
+            .iter()
+            .map(|(uuid, info)| (*uuid, info.head.flags))
+            .collect();
+        let (size, data) = Self::device_list(rflags, tas, blen);
+        out.write_at(platform, 0, &data)?;
+        params
+            .set_values(0, 0, size as u64)
+            .expect("index is in range");
+        Ok(if size > blen {
+            TeeResult::ShortBuffer
+        } else {
+            TeeResult::Success
+        })
+    }
+
+    /// Returns `(size, data)` like OP-TEE's `get_devices()`: `size` covers all
+    /// matching UUIDs. `data` holds the whole UUIDs that fit in `blen`.
+    fn device_list(
+        rflags: TaFlags,
+        mut tas: Vec<(TeeUuid, TaFlags)>,
+        blen: usize,
+    ) -> (usize, Vec<u8>) {
+        tas.sort_unstable_by_key(|(uuid, _)| uuid.to_bytes());
+
+        let mut size = 0usize;
+        let mut data = Vec::new();
+        for (uuid, flags) in tas {
+            let flags = flags.intersection(DEVICE_ENUM_MASK);
+            if flags.bits().count_ones() > 1 {
+                litebox_util_log::warn!(uuid:? = uuid; "device PTA: skipping TA with inconsistent flags");
+                continue;
+            }
+            if flags.intersects(rflags) {
+                let octets = uuid.to_bytes();
+                if size + octets.len() <= blen {
+                    data.extend_from_slice(&octets);
+                }
+                size += octets.len();
+            }
+        }
+        (size, data)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn uuid(seed: u8) -> TeeUuid {
+        TeeUuid::from_bytes([seed; 16])
+    }
+
+    fn octets(uuids: &[TeeUuid]) -> Vec<u8> {
+        uuids.iter().flat_map(|u| u.to_bytes()).collect()
+    }
+
+    #[test]
+    fn device_list_filters_and_encodes() {
+        let tas = alloc::vec![
+            (uuid(3), TaFlags::DEVICE_ENUM_SUPP),
+            (uuid(2), TaFlags::DEVICE_ENUM | TaFlags::SINGLE_INSTANCE),
+            (uuid(1), TaFlags::DEVICE_ENUM),
+            (uuid(4), TaFlags::SINGLE_INSTANCE),
+            // More than one stage: skipped.
+            (uuid(5), TaFlags::DEVICE_ENUM | TaFlags::DEVICE_ENUM_SUPP),
+            (
+                uuid(6),
+                TaFlags::DEVICE_ENUM | TaFlags::DEVICE_ENUM_TEE_STORAGE_PRIVATE
+            ),
+        ];
+        let list = |rflags, blen| DevicePta::device_list(rflags, tas.clone(), blen);
+
+        assert_eq!(list(TaFlags::DEVICE_ENUM, 0), (32, Vec::new()));
+        // Partial copy on short buffer.
+        assert_eq!(list(TaFlags::DEVICE_ENUM, 31), (32, octets(&[uuid(1)])));
+        assert_eq!(
+            list(TaFlags::DEVICE_ENUM, 64),
+            (32, octets(&[uuid(1), uuid(2)]))
+        );
+        assert_eq!(
+            list(TaFlags::DEVICE_ENUM_SUPP, 16),
+            (16, octets(&[uuid(3)]))
+        );
+    }
 }

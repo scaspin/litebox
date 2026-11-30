@@ -27,7 +27,7 @@ mod tests;
 
 use errors::{
     AcceptError, BindError, CloseError, ConnectError, ListenError, LocalAddrError, ReceiveError,
-    RemoteAddrError, SendError, SocketError,
+    RemoteAddrError, SendError, ShutdownError, SocketError,
 };
 use local_ports::{LocalPort, LocalPortAllocator};
 
@@ -232,8 +232,26 @@ pub(crate) struct TcpSpecific {
     server_socket: Option<TcpServerSpecific>,
     /// Whether to immediately close the socket when closed (i.e., no graceful FIN handshake)
     immediate_close: AtomicBool,
-    /// Timestamp when `connect` was initiated
-    connect_initiated_at_us: Option<smoltcp::time::Instant>,
+    /// The connection status, as reported to the user of the socket
+    connection_status: ConnectionStatus,
+}
+
+/// The connection status of a TCP socket, as reported to its user.
+///
+/// This is not the TCP state of the connection: it changes only when an operation reports a
+/// change, so it can lag behind the TCP state, and it does not follow the connection as it closes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConnectionStatus {
+    /// Never connected, or the failure of the last attempt has been reported, so a connection
+    /// attempt can be started
+    Unconnected,
+    /// A connection attempt, started at `initiated_at`, whose outcome is not yet reported
+    Connecting {
+        initiated_at: smoltcp::time::Instant,
+    },
+    /// Connected, as reported by `connect` or by `accept`. This stays even after the connection
+    /// closes, since the socket cannot connect again.
+    Connected,
 }
 
 /// Socket-specific data for TCP server sockets
@@ -270,6 +288,15 @@ impl TcpServerSpecific {
                 .push(socket_set.add(listening_socket));
         }
     }
+}
+
+/// Whether a pending connection on a listening socket has completed its handshake and can be
+/// accepted, including a connection the peer has already half-closed.
+fn is_acceptable(socket: &tcp::Socket) -> bool {
+    matches!(
+        socket.state(),
+        tcp::State::Established | tcp::State::CloseWait
+    )
 }
 
 /// Socket-specific data for UDP sockets
@@ -581,6 +608,13 @@ where
             (Protocol::Tcp, NetworkProxy::Stream(proxy)) => {
                 let tcp_socket = socket_set.get_mut::<tcp::Socket>(socket_handle.handle);
 
+                // Observe the handshake before sending a FIN below, which leaves `Established`.
+                // The peer may also have already sent its FIN.
+                if let tcp::State::Established | tcp::State::CloseWait = tcp_socket.state() {
+                    proxy.set_state(socket_channel::SocketState::Connected);
+                    proxy.clear_async_error();
+                }
+
                 // Drain TX buffer: from ring buffer directly to smoltcp
                 while tcp_socket.can_send() {
                     let sent = proxy
@@ -589,21 +623,49 @@ where
                         break;
                     }
                 }
+                // Send FIN once all data written before `SHUT_WR` has been handed to smoltcp.
+                // The flag must be checked first; see `StreamSocketChannel::shutdown_write`.
+                if proxy.is_write_shutdown() && !proxy.has_pending_tx() && tcp_socket.may_send() {
+                    tcp_socket.close();
+                }
+
+                // An unconnected socket has no connection to receive from or report on, even if
+                // smoltcp still holds data or the FIN of a failed one.
+                let tcp_specific = socket_handle.specific.tcp();
+                let connected = tcp_specific.connection_status != ConnectionStatus::Unconnected;
 
                 // Drain RX buffer: from smoltcp directly to ring buffer
-                while tcp_socket.can_recv() {
+                while connected && tcp_socket.can_recv() {
                     let received = proxy
                         .push_rx_data_with(|buf| tcp_socket.recv_slice(buf).unwrap_or_default());
                     if received == 0 {
                         break;
                     }
                 }
-
-                if let tcp::State::Established = tcp_socket.state() {
-                    proxy.set_state(socket_channel::SocketState::Connected);
-                    proxy.clear_async_error();
+                // smoltcp reports `Finished` only once the peer's FIN has been received and all
+                // data before it has been moved to the channel.
+                let fin_received =
+                    connected && matches!(tcp_socket.peek(0), Err(tcp::RecvError::Finished));
+                if fin_received {
+                    proxy.shutdown_read();
                 }
-                let tcp_specific = socket_handle.specific.tcp();
+
+                // Record the peer's FIN as soon as it is seen, so that poll reports it at once.
+                // This also tells a reset from a graceful close below, since smoltcp does not say
+                // whether a closed connection received the FIN.
+                if fin_received
+                    || connected
+                        && matches!(
+                            tcp_socket.state(),
+                            tcp::State::CloseWait
+                                | tcp::State::LastAck
+                                | tcp::State::Closing
+                                | tcp::State::TimeWait
+                        )
+                {
+                    proxy.set_peer_closed();
+                }
+
                 // Update socket state in the channel
                 // server socket that is listening also has closed state
                 if !tcp_socket.is_open() && tcp_specific.server_socket.is_none() {
@@ -611,8 +673,10 @@ where
                     match proxy.state() {
                         socket_channel::SocketState::Connecting => {
                             // Socket closed while connecting. Distinguish RST from timeout.
-                            let error = match tcp_specific.connect_initiated_at_us {
-                                Some(initiated_at) if now - initiated_at >= TCP_CONNECT_TIMEOUT => {
+                            let error = match tcp_specific.connection_status {
+                                ConnectionStatus::Connecting { initiated_at }
+                                    if now - initiated_at >= TCP_CONNECT_TIMEOUT =>
+                                {
                                     errors::SocketAsyncError::TimedOut
                                 }
                                 _ => errors::SocketAsyncError::ConnectionRefused,
@@ -621,10 +685,26 @@ where
                             proxy.set_state(socket_channel::SocketState::Error);
                         }
                         socket_channel::SocketState::Connected => {
-                            // Connection was reset by peer
-                            proxy.set_async_error(errors::SocketAsyncError::ConnectionReset);
-                            proxy.set_state(socket_channel::SocketState::Closed);
+                            // Without the peer's FIN, the connection was reset. Report the reset
+                            // at once, even if received data is still unread.
+                            if !proxy.is_peer_closed() {
+                                proxy.set_async_error(errors::SocketAsyncError::ConnectionReset);
+                            }
+                            if tcp_socket.can_recv() {
+                                // smoltcp still holds data that did not fit in the channel.
+                                // Fail writes now, but close the channel only after that data
+                                // is read.
+                                //
+                                // Known limitation: smoltcp discards this data when `TimeWait`
+                                // expires, so data still left unread then is lost.
+                                proxy.shutdown_write();
+                            } else {
+                                proxy.set_state(socket_channel::SocketState::Closed);
+                            }
+                            proxy.set_peer_closed();
                         }
+                        // A socket that has not connected stays unconnected.
+                        socket_channel::SocketState::Initial => {}
                         _ => {
                             proxy.set_state(socket_channel::SocketState::Closed);
                         }
@@ -637,10 +717,7 @@ where
                     server_socket
                         .socket_set_handles
                         .iter()
-                        .any(|&h| {
-                            let socket: &tcp::Socket = socket_set.get(h);
-                            socket.state() == tcp::State::Established
-                        })
+                        .any(|&h| is_acceptable(socket_set.get(h)))
                         .then(|| {
                             proxy.set_readable(true);
                             proxy.notify_io_event(Events::IN);
@@ -784,7 +861,7 @@ where
                     local_port: None,
                     server_socket: None,
                     immediate_close: AtomicBool::new(false),
-                    connect_initiated_at_us: None,
+                    connection_status: ConnectionStatus::Unconnected,
                 }),
                 Protocol::Udp => ProtocolSpecific::Udp(UdpSpecific {
                     remote_endpoint: None,
@@ -871,9 +948,12 @@ where
             }
             super::fd::CloseResult::Duplicated(dup_fd) => {
                 // It seems like there might be other duplicates around (e.g., due to `dup`), so we
-                // can't immediately close it out.
-                // We attempt to queue it for future closure and then just return.
+                // can't immediately close it out. We queue it for closure, and then immediately
+                // close out any queued entries that are no longer referenced elsewhere (e.g., if
+                // this was the last remaining duplicate).
                 self.queued_for_closure.push(dup_fd);
+                drop(dt);
+                self.attempt_to_close_queued();
             }
             super::fd::CloseResult::Deferred => {
                 let Some(()) = dt.with_entry_mut(fd, |entry| entry.entry.consider_closed = true)
@@ -955,8 +1035,17 @@ where
 
     /// Initiate a connection to an IP address
     ///
-    /// When `check_progress` is false, this function attempts to initiate a connection.
-    /// Otherwise, this function checks the progress of an ongoing connection.
+    /// When `check_progress` is false, this function starts a connection attempt on an unconnected
+    /// socket, reusing its local port if it has one, and otherwise reports the state of the
+    /// socket: [`ConnectError::AlreadyInProgress`] while an earlier attempt is in progress, and
+    /// [`ConnectError::AlreadyConnected`] once connected or listening. When `check_progress` is
+    /// true, this function checks the progress of an ongoing connection.
+    ///
+    /// The outcome of a TCP connection attempt is reported once, by the first call to observe it.
+    /// This includes the loss of a connection that no call has yet reported as established. A
+    /// reported failure discards what is left of the connection and leaves the socket unconnected,
+    /// so that another attempt can be started. A failure whose error another operation has already
+    /// reported is reported as [`ConnectError::ConnectionAborted`].
     pub fn connect(
         &mut self,
         fd: &SocketFd<Platform>,
@@ -975,49 +1064,111 @@ where
         let now = self.now();
         let ret = match socket_handle.protocol() {
             Protocol::Tcp => {
-                let check_state = |state: tcp::State| -> Result<(), ConnectError> {
-                    match state {
-                        tcp::State::Established => {
-                            // already connected
+                // Record what the latest packets did to the connection, as the next pass of the
+                // network worker would, so that the outcome reported below is up to date.
+                Self::drain_socket_channel_buffers(&mut self.socket_set, socket_handle, now);
+                let socket: &mut tcp::Socket = self.socket_set.get_mut(socket_handle.handle);
+                let tcp_specific = socket_handle.specific.tcp_mut();
+                let connecting = matches!(
+                    tcp_specific.connection_status,
+                    ConnectionStatus::Connecting { .. }
+                );
+                if check_progress || connecting {
+                    let mut result = match socket.state() {
+                        tcp::State::Established
+                        | tcp::State::CloseWait
+                        | tcp::State::FinWait1
+                        | tcp::State::FinWait2
+                        | tcp::State::Closing
+                        | tcp::State::LastAck => {
+                            // already connected (either side may have since shut down writes)
                             Ok(())
                         }
-                        tcp::State::Closed | tcp::State::TimeWait => {
+                        tcp::State::SynSent | tcp::State::SynReceived if check_progress => {
+                            Err(ConnectError::InProgress)
+                        }
+                        tcp::State::SynSent | tcp::State::SynReceived => {
+                            Err(ConnectError::AlreadyInProgress)
+                        }
+                        tcp::State::Closed | tcp::State::Listen | tcp::State::TimeWait => {
                             Err(ConnectError::InvalidState)
                         }
-                        tcp::State::SynSent => Err(ConnectError::InProgress),
-                        s => unimplemented!("state: {:?}", s),
+                    };
+                    match result {
+                        Ok(()) => tcp_specific.connection_status = ConnectionStatus::Connected,
+                        Err(ConnectError::InvalidState) => {
+                            // Report the failure recorded for the attempt, if any. A failure that
+                            // another operation has already reported leaves only an abort.
+                            let recorded = socket_handle
+                                .proxy
+                                .as_ref()
+                                .map(|proxy| proxy.get_async_error(false));
+                            result = match recorded {
+                                Some(Some(errors::SocketAsyncError::ConnectionReset)) => {
+                                    Err(ConnectError::ConnectionReset)
+                                }
+                                Some(Some(errors::SocketAsyncError::TimedOut)) => {
+                                    Err(ConnectError::TimedOut)
+                                }
+                                Some(None) => Err(ConnectError::ConnectionAborted),
+                                _ => Err(ConnectError::InvalidState),
+                            };
+                            // Reporting the failure leaves the socket unconnected.
+                            tcp_specific.connection_status = ConnectionStatus::Unconnected;
+                        }
+                        _ => {}
                     }
-                };
-
-                let socket: &mut tcp::Socket = self.socket_set.get_mut(socket_handle.handle);
-                if check_progress {
-                    check_state(socket.state())
+                    result
+                } else if tcp_specific.connection_status == ConnectionStatus::Connected
+                    || tcp_specific
+                        .server_socket
+                        .as_ref()
+                        .is_some_and(|server_socket| server_socket.backlog.is_some())
+                {
+                    Err(ConnectError::AlreadyConnected)
                 } else {
-                    let local_port = self.local_port_allocator.ephemeral_port()?;
-                    let local_endpoint: smoltcp::wire::IpListenEndpoint = local_port.port().into();
+                    // Reuse the local port from `bind` or from an earlier attempt, if any.
+                    let (local_port, ephemeral) = match tcp_specific.local_port.take() {
+                        Some(local_port) => (local_port, false),
+                        None => (self.local_port_allocator.ephemeral_port()?, true),
+                    };
+                    let local_endpoint = smoltcp::wire::IpListenEndpoint {
+                        addr: tcp_specific
+                            .server_socket
+                            .as_ref()
+                            .and_then(|server_socket| server_socket.ip_listen_endpoint.addr)
+                            .filter(|addr| !addr.is_unspecified()),
+                        port: local_port.port(),
+                    };
                     let addr: smoltcp::wire::IpEndpoint = (*addr).into();
                     match socket.connect(self.interface.context(), addr, local_endpoint) {
                         Ok(()) => {
                             socket.set_timeout(Some(TCP_CONNECT_TIMEOUT));
-                            let tcp_specific = socket_handle.tcp_mut();
-                            tcp_specific.connect_initiated_at_us = Some(now);
-                            let old_port = tcp_specific.local_port.replace(local_port);
-                            if old_port.is_some() {
-                                // Need to think about how to handle this situation
-                                unimplemented!()
+                            tcp_specific.local_port = Some(local_port);
+                            tcp_specific.server_socket = None;
+                            tcp_specific.connection_status =
+                                ConnectionStatus::Connecting { initiated_at: now };
+                            // The new attempt has no error yet.
+                            if let Some(proxy) = &socket_handle.proxy {
+                                let _ = proxy.get_async_error(true);
                             }
-                            check_state(socket.state())
+                            Err(ConnectError::InProgress)
                         }
+                        // An unconnected socket is always closed.
                         Err(tcp::ConnectError::InvalidState) => unreachable!(),
                         Err(tcp::ConnectError::Unaddressable) => {
-                            self.local_port_allocator.deallocate(local_port);
+                            if ephemeral {
+                                self.local_port_allocator.deallocate(local_port);
+                            } else {
+                                tcp_specific.local_port = Some(local_port);
+                            }
                             Err(ConnectError::Unaddressable)
                         }
                     }
                 }
             }
             Protocol::Udp => {
-                if addr.port() == 0 {
+                if addr.port() == 0 || addr.ip().is_unspecified() {
                     return Err(ConnectError::Unaddressable);
                 }
                 let socket: &mut udp::Socket = self.socket_set.get_mut(socket_handle.handle);
@@ -1036,25 +1187,22 @@ where
             Protocol::Raw { protocol: _ } => unimplemented!(),
         };
 
-        let mut result = ret;
         if let Some(proxy) = &socket_handle.proxy {
             match ret {
                 Ok(()) => proxy.set_state(socket_channel::SocketState::Connected),
                 Err(ConnectError::InProgress) => {
                     proxy.set_state(socket_channel::SocketState::Connecting);
                 }
-                Err(ConnectError::Unaddressable) => {
-                    proxy.set_async_error(errors::SocketAsyncError::ConnectionRefused);
-                }
-                Err(ConnectError::InvalidState) => {
-                    // Distinguish timeout from RST using elapsed time
-                    match socket_handle.tcp().connect_initiated_at_us {
-                        Some(initiated_at) if now - initiated_at >= TCP_CONNECT_TIMEOUT => {
-                            proxy.set_async_error(errors::SocketAsyncError::TimedOut);
-                            result = Err(ConnectError::TimedOut);
-                        }
-                        _ => proxy.set_async_error(errors::SocketAsyncError::ConnectionRefused),
-                    }
+                Err(
+                    ConnectError::InvalidState
+                    | ConnectError::TimedOut
+                    | ConnectError::ConnectionReset
+                    | ConnectError::ConnectionAborted,
+                ) => {
+                    // The failure is reported here, so it is no longer pending, and the socket is
+                    // unconnected again.
+                    let _ = proxy.get_async_error(true);
+                    proxy.disconnect();
                 }
                 Err(_) => {}
             }
@@ -1063,7 +1211,7 @@ where
         drop(descriptor_table);
 
         self.automated_platform_interaction(PollDirection::Both);
-        result
+        ret
     }
 
     /// Get the local address and port a socket is bound to.
@@ -1331,12 +1479,12 @@ where
                     let socket: &tcp::Socket = self.socket_set.get(h);
                     socket.is_open()
                 });
-                // Find a socket that has progressed further in its TCP state machine, by finding a
-                // socket in an established state
-                let Some(position) = server_socket.socket_set_handles.iter().position(|&h| {
-                    let socket: &tcp::Socket = self.socket_set.get(h);
-                    socket.state() == tcp::State::Established
-                }) else {
+                // Find a socket that has completed its handshake
+                let Some(position) = server_socket
+                    .socket_set_handles
+                    .iter()
+                    .position(|&h| is_acceptable(self.socket_set.get(h)))
+                else {
                     if let Some(proxy) = &socket_handle.proxy {
                         // No connections are ready; make sure the readable flag is cleared
                         proxy.set_readable(false);
@@ -1367,7 +1515,7 @@ where
                         local_port,
                         server_socket: None,
                         immediate_close: AtomicBool::new(false),
-                        connect_initiated_at_us: None,
+                        connection_status: ConnectionStatus::Connected,
                     }),
                     proxy: None,
                 };
@@ -1383,6 +1531,78 @@ where
             ProtocolSpecific::Icmp(_) => unimplemented!(),
             ProtocolSpecific::Raw(_) => unimplemented!(),
         }
+    }
+
+    /// Shut down part or all of a connection.
+    ///
+    /// Data received before the read side is shut down can still be read; data written before
+    /// the write side is shut down is still sent, followed by a FIN for TCP. Shutting down the
+    /// read side of a listening socket stops listening (pending connections are reset) and leaves
+    /// the socket unconnected, and shutting down a TCP socket that is still connecting aborts the
+    /// connection attempt, reports `ConnectionReset`, and leaves the socket unconnected.
+    /// An unconnected socket is shut down too, even though `NotConnected` is returned.
+    pub fn shutdown(
+        &mut self,
+        fd: &SocketFd<Platform>,
+        how: Shutdown,
+    ) -> Result<(), ShutdownError> {
+        let descriptor_table = self.litebox.descriptor_table();
+        let mut table_entry = descriptor_table
+            .get_entry_mut(fd)
+            .ok_or(ShutdownError::InvalidFd)?;
+        let socket_handle = &mut table_entry.entry;
+        let Some(proxy) = socket_handle.proxy.as_deref() else {
+            unimplemented!("shutdown requires a socket proxy")
+        };
+        match &mut socket_handle.specific {
+            ProtocolSpecific::Tcp(TcpSpecific {
+                server_socket: Some(server_socket),
+                ..
+            }) if server_socket.backlog.is_some() => {
+                if how.is_shutdown_read() {
+                    for handle in server_socket.socket_set_handles.drain(..) {
+                        self.socket_set.get_mut::<tcp::Socket>(handle).abort();
+                        self.closing_in_background.push(handle);
+                    }
+                    server_socket.backlog = None;
+                    proxy.set_readable(false);
+                    proxy.set_state(socket_channel::SocketState::Initial);
+                }
+            }
+            ProtocolSpecific::Tcp(tcp_specific) => {
+                let tcp_socket = self.socket_set.get_mut::<tcp::Socket>(socket_handle.handle);
+                match tcp_socket.state() {
+                    tcp::State::SynSent => {
+                        // The socket is unconnected again, so the worker does not report the
+                        // aborted attempt as a refused connection.
+                        tcp_socket.abort();
+                        tcp_specific.connection_status = ConnectionStatus::Unconnected;
+                        proxy.set_async_error(errors::SocketAsyncError::ConnectionReset);
+                        proxy.set_state(socket_channel::SocketState::Initial);
+                    }
+                    tcp::State::Closed | tcp::State::Listen | tcp::State::TimeWait => {
+                        // As for UDP, shut down even an unconnected socket.
+                        proxy.shutdown(how);
+                        return Err(ShutdownError::NotConnected);
+                    }
+                    _ => proxy.shutdown(how),
+                }
+            }
+            ProtocolSpecific::Udp(udp_specific) => {
+                // Shut down even an unconnected socket (waking blocked receivers) before
+                // reporting that it is not connected.
+                proxy.shutdown(how);
+                if udp_specific.remote_endpoint.is_none() {
+                    return Err(ShutdownError::NotConnected);
+                }
+            }
+            ProtocolSpecific::Icmp(_) | ProtocolSpecific::Raw(_) => unimplemented!(),
+        }
+        drop(table_entry);
+        drop(descriptor_table);
+
+        self.automated_platform_interaction(PollDirection::Both);
+        Ok(())
     }
 
     /// Send data over a socket, optionally specifying the destination address.
@@ -1489,6 +1709,14 @@ where
         }
 
         let ret = match socket_handle.protocol() {
+            // An unconnected socket has no connection to receive from, even if smoltcp still
+            // holds data of a failed one.
+            Protocol::Tcp
+                if socket_handle.specific.tcp().connection_status
+                    == ConnectionStatus::Unconnected =>
+            {
+                Err(ReceiveError::SocketInInvalidState)
+            }
             Protocol::Tcp => {
                 if let Some(source_addr) = source_addr {
                     // TCP is connection-oriented, so no need to provide a source address
@@ -1679,6 +1907,30 @@ bitflags! {
         const NOSIGNAL = 0x4000;
         /// `MSG_OOB`: sends out-of-band data.
         const OOB = 0x1;
+    }
+}
+
+/// Which side(s) of a socket to shut down; see [`Network::shutdown`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Shutdown {
+    /// Further receptions are disallowed (`SHUT_RD`).
+    Read,
+    /// Further transmissions are disallowed (`SHUT_WR`).
+    Write,
+    /// Further receptions and transmissions are disallowed (`SHUT_RDWR`).
+    Both,
+}
+
+impl Shutdown {
+    /// Returns `true` when this disables the receive side (`Read` or `Both`).
+    #[must_use]
+    pub fn is_shutdown_read(self) -> bool {
+        matches!(self, Self::Read | Self::Both)
+    }
+    /// Returns `true` when this disables the send side (`Write` or `Both`).
+    #[must_use]
+    pub fn is_shutdown_write(self) -> bool {
+        matches!(self, Self::Write | Self::Both)
     }
 }
 

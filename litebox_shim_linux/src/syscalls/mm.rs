@@ -5,19 +5,24 @@
 //! Most of these syscalls which are not backed by files are implemented in [`litebox_common_linux::mm`].
 
 use alloc::collections::{BTreeMap, BTreeSet};
-use litebox::{
-    mm::linux::{MappingError, PAGE_SIZE, PageRange},
-    platform::{
-        PageManagementProvider, RawConstPointer,
-        page_mgmt::{FixedAddressBehavior, MemoryRegionPermissions},
+use alloc::sync::Arc;
+use litebox::fs::errors::ReadError;
+use litebox::platform::page_mgmt::MemoryRegionPermissions;
+use litebox_common_linux::PAGE_SIZE;
+use litebox_common_linux::{
+    MRemapFlags, MapFlags, ProtFlags,
+    errno::Errno,
+    loader::{
+        TRAMPOLINE_HEADER_SIZE, TrampolineHeaderError, TrampolineLayout, parse_trampoline_header,
     },
+    vmem::{CreatePagesFlags, MappingError, VmemProtectError},
 };
-use litebox_common_linux::{MRemapFlags, MapFlags, ProtFlags, errno::Errno};
 
-use crate::ShimFS;
+use crate::FileFd;
 use crate::ShimPlatform;
 use crate::Task;
 use crate::UserPtrMut;
+use crate::syscalls::file::AnyTypedFd;
 use litebox::utils::TruncateExt as _;
 use object::elf::{ET_DYN, FileHeader64, PT_LOAD, ProgramHeader64};
 use object::endian::LittleEndian;
@@ -27,7 +32,20 @@ compile_error!("ELF patching code assumes 64-bit pointers (u64 <-> usize is loss
 
 const ENDIAN: LittleEndian = LittleEndian;
 
-/// Per-fd state for the shim's runtime ELF syscall rewriter.
+/// Outcome of initializing [`ElfPatchState`] for a file mapping.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ElfPatchInit {
+    /// Patch state is cached for the file.
+    Ready,
+    /// The file is not a patchable ELF; nothing is cached.
+    Untracked,
+    /// The file is a pre-patched `ET_DYN`, but this mapping does not reveal its load base.
+    MissingLoadBase,
+    /// The file carries malformed LiteBox trampoline metadata.
+    Malformed,
+}
+
+/// Per-descriptor state for the shim's runtime ELF syscall rewriter.
 ///
 /// Tracks base address and trampoline write cursor for each ELF file that
 /// has executable segments mapped via `do_mmap_file()`.
@@ -59,14 +77,43 @@ pub(crate) struct ElfPatchState {
     patched_ranges: BTreeSet<(usize, usize)>,
 }
 
-/// Per-process collection of ELF patching state, keyed by fd number.
-pub(crate) type ElfPatchCache = BTreeMap<i32, ElfPatchState>;
+/// Identity of a resolved filesystem descriptor.
+pub(crate) struct ElfPatchKey<Platform: ShimPlatform>(Arc<FileFd<Platform>>);
 
-#[inline]
-fn align_up(addr: usize, align: usize) -> usize {
-    debug_assert!(align.is_power_of_two());
-    (addr + align - 1) & !(align - 1)
+impl<Platform: ShimPlatform> Clone for ElfPatchKey<Platform> {
+    fn clone(&self) -> Self {
+        Self(Arc::clone(&self.0))
+    }
 }
+
+impl<Platform: ShimPlatform> PartialEq for ElfPatchKey<Platform> {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl<Platform: ShimPlatform> Eq for ElfPatchKey<Platform> {}
+
+impl<Platform: ShimPlatform> PartialOrd for ElfPatchKey<Platform> {
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl<Platform: ShimPlatform> Ord for ElfPatchKey<Platform> {
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        Arc::as_ptr(&self.0).cmp(&Arc::as_ptr(&other.0))
+    }
+}
+
+/// Per-process ELF patching state, keyed by retained descriptor identity.
+///
+/// TODO: Deferred patching currently assumes the descriptor remains open until its
+/// mappings gain `PROT_EXEC`. Closing the descriptor removes its entry even if
+/// mappings survive, so `mmap -> close -> mprotect(PROT_EXEC)` can skip patching.
+/// Supporting that sequence requires patch state to follow mapping lifetime,
+/// independently of descriptor lifetime.
+pub(crate) type ElfPatchCache<Platform> = BTreeMap<ElfPatchKey<Platform>, ElfPatchState>;
 
 #[inline]
 fn align_down(addr: usize, align: usize) -> usize {
@@ -74,9 +121,9 @@ fn align_down(addr: usize, align: usize) -> usize {
     addr & !(align - 1)
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
+impl<Platform: ShimPlatform> Task<Platform> {
     #[inline]
-    fn do_mmap(
+    pub(crate) fn do_mmap(
         &self,
         suggested_addr: Option<usize>,
         len: usize,
@@ -85,13 +132,15 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         ensure_space_after: bool,
         op: impl FnOnce(UserPtrMut<u8>) -> Result<usize, MappingError>,
     ) -> Result<UserPtrMut<u8>, MappingError> {
-        litebox_common_linux::mm::do_mmap(
-            &self.global.pm,
+        self.global.mm.do_mmap(
             suggested_addr,
             len,
             prot,
             flags,
-            ensure_space_after,
+            litebox_common_linux::mm::MmapPlacement {
+                direction: litebox::platform::page_mgmt::AllocationDirection::TopDown,
+                ensure_space_after,
+            },
             op,
         )
     }
@@ -103,9 +152,10 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         len: usize,
         prot: ProtFlags,
         flags: MapFlags,
-    ) -> Result<UserPtrMut<u8>, MappingError> {
+    ) -> Result<UserPtrMut<u8>, Errno> {
         let op = |_| Ok(0);
         self.do_mmap(suggested_addr, len, prot, flags, false, op)
+            .map_err(Errno::from)
     }
 
     fn do_mmap_file(
@@ -116,38 +166,52 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         flags: MapFlags,
         fd: i32,
         offset: usize,
-    ) -> Result<UserPtrMut<u8>, MappingError> {
+    ) -> Result<UserPtrMut<u8>, Errno> {
         let is_exec = prot.contains(ProtFlags::PROT_EXEC);
+        let AnyTypedFd::Fs(typed_fd) = self.typed_fd(fd)? else {
+            return Err(Errno::ENODEV);
+        };
 
         // Perform the normal mmap first (CoW or memcpy fallback).
         let result = if let Some(cow_result) =
-            self.try_cow_mmap_file(suggested_addr, len, &prot, &flags, fd, offset)
+            self.try_cow_mmap_file(suggested_addr, len, prot, flags, &typed_fd, offset)
         {
             cow_result?
         } else {
-            self.do_mmap_file_memcpy(suggested_addr, len, prot, flags, fd, offset)?
+            self.do_mmap_file_memcpy(suggested_addr, len, prot, flags, &typed_fd, offset)?
         };
+
+        let syscall_entry = self.global.platform.get_syscall_entry_point();
+        if syscall_entry == 0 {
+            return Ok(result);
+        }
+
+        let patch_key = ElfPatchKey(typed_fd);
 
         // Runtime syscall rewriting: patch PROT_EXEC segments in-place.
         if is_exec {
-            let syscall_entry = self.global.platform.get_syscall_entry_point();
-            if syscall_entry != 0
-                && !self.maybe_patch_exec_segment(result, len, fd, syscall_entry, Some(offset))
+            if !self.maybe_patch_exec_segment(result, len, &patch_key, syscall_entry, Some(offset))
             {
                 // Trampoline setup failed for a pre-patched binary whose
                 // .text already contains JMPs to the trampoline address.
                 // Continuing would guarantee a SIGSEGV on the first
                 // rewritten syscall, so fail the mmap instead.
-                let _ = self.sys_munmap(result, len);
-                return Err(MappingError::OutOfMemory);
+                self.sys_munmap(result, len)?;
+                return Err(Errno::ENOMEM);
             }
         } else {
             // Ensure patch state is initialized for this fd (no-op if already done).
-            self.init_elf_patch_state(fd, result.as_usize(), offset);
+            // A missing load base is not fatal here: a later mapping may reveal it.
+            if self.try_init_elf_patch_state(&patch_key, result.as_usize(), offset)
+                == ElfPatchInit::Malformed
+            {
+                self.sys_munmap(result, len)?;
+                return Err(Errno::ENOMEM);
+            }
             // Track non-exec file mappings so we can patch them if they later
             // gain PROT_EXEC via mprotect.
             let mut cache = self.global.elf_patch_cache.lock();
-            if let Some(state) = cache.get_mut(&fd) {
+            if let Some(state) = cache.get_mut(&patch_key) {
                 let mapping_key = (result.as_usize(), len);
                 // Overlapping entries are safe here: file_mappings is only used
                 // to know which (addr, len) ranges belong to this fd so we can
@@ -169,33 +233,17 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         &self,
         suggested_addr: Option<usize>,
         len: usize,
-        prot: &ProtFlags,
-        flags: &MapFlags,
-        fd: i32,
+        prot: ProtFlags,
+        flags: MapFlags,
+        fd: &FileFd<Platform>,
         offset: usize,
     ) -> Option<Result<UserPtrMut<u8>, MappingError>> {
         if !len.is_multiple_of(PAGE_SIZE) {
             return None;
         }
 
-        let Ok(fd) = u32::try_from(fd).and_then(usize::try_from) else {
-            return None;
-        };
-
         let files = self.files.borrow();
-        let raw_fd = fd;
-
-        let static_data = files
-            .run_on_raw_fd(
-                raw_fd,
-                |typed_fd| files.fs.get_static_backing_data(typed_fd),
-                |_| None,
-                |_| None,
-                |_| None,
-                |_| None,
-                |_| None,
-            )
-            .ok()??;
+        let static_data = files.fs.get_static_backing_data(fd)?;
 
         if offset > static_data.len() {
             return None;
@@ -207,61 +255,17 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             return None;
         }
 
-        let fixed_behavior = if flags.contains(MapFlags::MAP_FIXED_NOREPLACE) {
-            FixedAddressBehavior::NoReplace
-        } else if flags.contains(MapFlags::MAP_FIXED) {
-            FixedAddressBehavior::Replace
-        } else {
-            FixedAddressBehavior::Hint
-        };
-
-        let permissions = {
-            let mut perms = MemoryRegionPermissions::empty();
-            perms.set(
-                MemoryRegionPermissions::READ,
-                prot.contains(ProtFlags::PROT_READ),
-            );
-            perms.set(
-                MemoryRegionPermissions::WRITE,
-                prot.contains(ProtFlags::PROT_WRITE),
-            );
-            perms.set(
-                MemoryRegionPermissions::EXEC,
-                prot.contains(ProtFlags::PROT_EXEC),
-            );
-            perms
-        };
-
-        // XXX: `try_allocate_cow_pages` and `register_existing_mapping` are not called under a
-        // unified lock, so there is a theoretical race if two threads concurrently attempt a
-        // fixed-address mapping with replacement at the same address. In practice this is benign:
-        // if a program races like this both threads will register the same mapping anyway. Updating
-        // to a begin/attempt/commit scheme could close this race window entirely.
-        match <_ as PageManagementProvider<{ PAGE_SIZE }>>::try_allocate_cow_pages(
-            self.global.platform,
-            suggested_addr.unwrap_or(0),
-            &static_data[offset..offset + len],
-            permissions,
-            fixed_behavior,
-        ) {
-            Ok(ptr) => {
-                let range =
-                    PageRange::new(ptr.as_usize(), ptr.as_usize().checked_add(len).unwrap())
-                        .unwrap();
-                // SAFETY: ptr is the freshly CoW-mapped region of exactly `len` bytes with
-                // `permissions`.
-                unsafe {
-                    self.global.pm.register_existing_mapping(
-                        range,
-                        permissions,
-                        true,
-                        fixed_behavior == FixedAddressBehavior::Replace,
-                        flags.contains(MapFlags::MAP_SHARED),
-                    )
-                }
-                .unwrap();
-                Some(Ok(UserPtrMut::from_platform_ptr::<Platform>(ptr)))
-            }
+        let create_flags = CreatePagesFlags::from(flags) | CreatePagesFlags::TOP_DOWN;
+        let permissions = MemoryRegionPermissions::from(prot);
+        match unsafe {
+            self.global.mm.try_create_cow_pages(
+                suggested_addr,
+                &static_data[offset..offset + len],
+                permissions,
+                create_flags,
+            )
+        } {
+            Ok(ptr) => Some(Ok(UserPtrMut::from_platform_ptr::<Platform>(ptr))),
             Err(_cow_not_supported) => None,
         }
     }
@@ -274,7 +278,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         len: usize,
         prot: ProtFlags,
         flags: MapFlags,
-        fd: i32,
+        fd: &FileFd<Platform>,
         offset: usize,
     ) -> Result<UserPtrMut<u8>, MappingError> {
         let op = |ptr: UserPtrMut<u8>| -> Result<usize, MappingError> {
@@ -286,14 +290,19 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             let mut buffer = [0; PAGE_SIZE];
             let mut copied = 0;
             while copied < len {
-                let size =
-                    self.sys_read(fd, &mut buffer, Some(file_offset))
-                        .map_err(|e| match e {
-                            Errno::EBADF => MappingError::BadFD(fd),
-                            Errno::EISDIR => MappingError::NotAFile,
-                            Errno::EACCES => MappingError::NotForReading,
-                            _ => unimplemented!(),
-                        })?;
+                let size = self
+                    .files
+                    .borrow()
+                    .fs
+                    .read(fd, &mut buffer, Some(file_offset))
+                    .map_err(|e| match e {
+                        // The raw fd was resolved once at syscall entry and is intentionally
+                        // not retained; this payload is discarded when converted to EBADF.
+                        ReadError::ClosedFd => MappingError::BadFD(-1),
+                        ReadError::NotAFile => MappingError::NotAFile,
+                        ReadError::NotForReading => MappingError::NotForReading,
+                        _ => unimplemented!(),
+                    })?;
                 if size == 0 {
                     break;
                 }
@@ -306,16 +315,24 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             Ok(copied)
         };
         let fixed_addr = flags.intersects(MapFlags::MAP_FIXED | MapFlags::MAP_FIXED_NOREPLACE);
-        self.do_mmap(
+        let ptr = self.do_mmap(
             suggested_addr,
             len,
-            prot,
+            ProtFlags::PROT_READ_WRITE,
             flags,
             // Note we need to ensure that the space after the mapping is available
             // so that we could load trampoline code right after the mapping.
             offset == 0 && !fixed_addr,
             op,
-        )
+        )?;
+        if prot != ProtFlags::PROT_READ_WRITE && self.sys_mprotect_raw(ptr, len, prot).is_err() {
+            // TODO: Protection may be unsupported (e.g. write-only), or another thread may
+            // have unmapped the range. Best-effort cleanup may unmap a replacement
+            // mapping if another thread unmaps and remaps this range before cleanup.
+            let _ = self.sys_munmap_raw(ptr, len);
+            return Err(VmemProtectError::UnsupportedProtection.into());
+        }
+        Ok(ptr)
     }
 
     /// Handle syscall `mmap`
@@ -360,10 +377,9 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             todo!("Unsupported flags {:?}", flags);
         }
 
-        let aligned_len = align_up(len, PAGE_SIZE);
-        if aligned_len == 0 {
-            return Err(Errno::ENOMEM);
-        }
+        let aligned_len = len
+            .checked_next_multiple_of(PAGE_SIZE)
+            .ok_or(Errno::ENOMEM)?;
         if offset.checked_add(aligned_len).is_none() {
             return Err(Errno::EOVERFLOW);
         }
@@ -374,7 +390,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         } else {
             self.do_mmap_file(suggested_addr, aligned_len, prot, flags, fd, offset)
         }
-        .map_err(Errno::from)
     }
 
     /// Handle syscall `munmap`
@@ -391,13 +406,17 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     /// patching logic to avoid deadlocks (the patch path holds elf_patch_cache).
     #[inline]
     fn sys_munmap_raw(&self, addr: UserPtrMut<u8>, len: usize) -> Result<(), Errno> {
-        litebox_common_linux::mm::sys_munmap(&self.global.pm, addr, len)
+        self.global.mm.sys_munmap(addr, len)
     }
 
     /// Clear `file_mappings` entries for any segments that overlap the
     /// unmapped range, so that re-mapping the same file region will be
     /// re-patched instead of skipped.
     fn clear_file_mappings_for_range(&self, unmap_start: usize, unmap_len: usize) {
+        if self.global.platform.get_syscall_entry_point() == 0 {
+            return;
+        }
+
         let unmap_end = unmap_start.saturating_add(unmap_len);
         let mut cache = self.global.elf_patch_cache.lock();
         for state in cache.values_mut() {
@@ -439,7 +458,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         len: usize,
         prot: ProtFlags,
     ) -> Result<(), Errno> {
-        litebox_common_linux::mm::sys_mprotect(&self.global.pm, addr, len, prot)
+        self.global.mm.sys_mprotect(addr, len, prot)
     }
 
     #[inline]
@@ -451,20 +470,22 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         flags: MRemapFlags,
         new_addr: usize,
     ) -> Result<UserPtrMut<u8>, Errno> {
-        litebox_common_linux::mm::sys_mremap(
-            &self.global.pm,
-            old_addr,
-            old_size,
-            new_size,
-            flags,
-            new_addr,
-        )
+        self.global
+            .mm
+            .sys_mremap(old_addr, old_size, new_size, flags, new_addr)
     }
 
     /// Handle syscall `brk`
     #[inline]
     pub(crate) fn sys_brk(&self, addr: UserPtrMut<u8>) -> Result<usize, Errno> {
-        litebox_common_linux::mm::sys_brk(&self.global.pm, addr)
+        // On failure, Linux returns the current break rather than a negative errno.
+        unsafe {
+            self.global
+                .mm
+                .brk(addr.as_usize())
+                .or_else(|_| self.global.mm.brk(0))
+        }
+        .map_err(Errno::from)
     }
 
     /// Handle syscall `madvise`
@@ -475,7 +496,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         len: usize,
         advice: litebox_common_linux::MadviseBehavior,
     ) -> Result<(), Errno> {
-        litebox_common_linux::mm::sys_madvise(&self.global.pm, addr, len, advice)
+        self.global.mm.sys_madvise(addr, len, advice)
     }
 
     // ── Runtime ELF syscall patching ─────────────────────────────────────
@@ -488,12 +509,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         let mprotect_end = mprotect_start.saturating_add(len);
 
         // Find unpatched file mappings that overlap this mprotect range.
-        // We collect (fd, vaddr, seg_len, file_offset) to avoid holding
+        // We collect (descriptor identity, vaddr, seg_len) to avoid holding
         // the lock while patching.
-        let to_patch: alloc::vec::Vec<(i32, usize, usize)> = {
+        let to_patch: alloc::vec::Vec<(ElfPatchKey<Platform>, usize, usize)> = {
             let cache = self.global.elf_patch_cache.lock();
             let mut result = alloc::vec::Vec::new();
-            for (&fd, state) in cache.iter() {
+            for (fd, state) in cache.iter() {
                 if state.pre_patched {
                     continue;
                 }
@@ -501,7 +522,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                     let seg_end = seg_start.saturating_add(seg_len);
                     // Check overlap with the mprotect range.
                     if seg_start < mprotect_end && seg_end > mprotect_start {
-                        result.push((fd, seg_start, seg_len));
+                        result.push((fd.clone(), seg_start, seg_len));
                     }
                 }
             }
@@ -511,10 +532,13 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         // A single mprotect range should only overlap mappings from one fd
         // (a given vaddr range is backed by at most one file at a time).
         if to_patch.len() > 1 {
-            let fds: BTreeSet<i32> = to_patch.iter().map(|(fd, _, _)| *fd).collect();
+            let fds: BTreeSet<_> = to_patch
+                .iter()
+                .map(|(fd, _, _)| Arc::as_ptr(&fd.0) as usize)
+                .collect();
             if fds.len() > 1 {
                 litebox_util_log::warn!(
-                    addr:? = mprotect_start, len:? = len, fds:? = fds;
+                    addr:? = mprotect_start, len:? = len, count:? = fds.len();
                     "mprotect +EXEC range overlaps file mappings from multiple fds"
                 );
             }
@@ -533,7 +557,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 continue;
             }
             let mapped_addr = UserPtrMut::<u8>::from_usize(patch_start);
-            self.maybe_patch_exec_segment(mapped_addr, patch_len, fd, syscall_entry, None);
+            self.maybe_patch_exec_segment(mapped_addr, patch_len, &fd, syscall_entry, None);
         }
     }
 
@@ -545,32 +569,38 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
     ///
     /// For ET_DYN binaries (PIE/shared libs), virtual addresses in program
     /// headers are relative to a base address chosen at load time. We derive
-    /// the base from the caller's mapping: `base = mapped_addr - p_vaddr` of
-    /// the segment being mapped. The `file_offset` parameter identifies which
-    /// segment is being mapped so we can look up its `p_vaddr`.
+    /// the base from the caller's mapping: segments are mapped at
+    /// `base + align_down(p_vaddr)`. The `file_offset` parameter identifies
+    /// which segment is being mapped so we can look up its `p_vaddr`.
     ///
     /// x86_64 only: assumes 64-bit ELF layout and program header offsets.
-    fn init_elf_patch_state(&self, fd: i32, mapped_addr: usize, file_offset: usize) {
+    fn try_init_elf_patch_state(
+        &self,
+        fd: &ElfPatchKey<Platform>,
+        mapped_addr: usize,
+        file_offset: usize,
+    ) -> ElfPatchInit {
         // Quick check: skip if already initialized.
-        if self.global.elf_patch_cache.lock().contains_key(&fd) {
-            return;
+        let mut cache = self.global.elf_patch_cache.lock();
+        if cache.contains_key(fd) {
+            return ElfPatchInit::Ready;
         }
 
         // Read the ELF header (64 bytes for Elf64).
         let mut ehdr_buf = [0u8; core::mem::size_of::<FileHeader64<LittleEndian>>()];
-        match self.sys_read(fd, &mut ehdr_buf, Some(0)) {
+        match self.files.borrow().fs.read(&fd.0, &mut ehdr_buf, Some(0)) {
             Ok(n) if n == ehdr_buf.len() => {}
-            _ => return, // Not readable or short read, skip
+            _ => return ElfPatchInit::Untracked, // Not readable or short read, skip
         }
 
         // Parse as typed ELF64 header.
         let Ok((ehdr, _)) = object::from_bytes::<FileHeader64<LittleEndian>>(&ehdr_buf) else {
-            return;
+            return ElfPatchInit::Untracked;
         };
 
         // Verify ELF magic
         if &ehdr.e_ident.magic != b"\x7fELF" {
-            return;
+            return ElfPatchInit::Untracked;
         }
 
         let e_type = ehdr.e_type.get(ENDIAN);
@@ -580,26 +610,31 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
         // Validate e_phentsize: must be at least sizeof(Elf64_Phdr).
         if e_phentsize < core::mem::size_of::<ProgramHeader64<LittleEndian>>() {
-            return;
+            return ElfPatchInit::Untracked;
         }
 
         // Read program headers.
         let Some(phdrs_size) = e_phentsize.checked_mul(e_phnum) else {
-            return;
+            return ElfPatchInit::Untracked;
         };
         if phdrs_size == 0 || phdrs_size > 0x10000 {
-            return; // Sanity check
+            return ElfPatchInit::Untracked; // Sanity check
         }
         let mut phdrs_buf = alloc::vec![0u8; phdrs_size];
-        match self.sys_read(fd, &mut phdrs_buf, Some(e_phoff)) {
+        match self
+            .files
+            .borrow()
+            .fs
+            .read(&fd.0, &mut phdrs_buf, Some(e_phoff))
+        {
             Ok(n) if n == phdrs_buf.len() => {}
-            _ => return,
+            _ => return ElfPatchInit::Untracked,
         }
 
-        // Find highest PT_LOAD end (p_vaddr + p_memsz) and compute base_addr
+        // Find highest PT_LOAD end (p_vaddr + p_memsz) and compute the relocation offset
         // by matching the segment whose p_offset corresponds to file_offset.
         let mut max_load_end: u64 = 0;
-        let mut base_addr: Option<usize> = None;
+        let mut relocation_offset: Option<usize> = None;
         for i in 0..e_phnum {
             let ph_bytes = &phdrs_buf[i * e_phentsize..][..e_phentsize];
             let Ok((ph, _)) = object::from_bytes::<ProgramHeader64<LittleEndian>>(ph_bytes) else {
@@ -621,21 +656,19 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             if end > max_load_end {
                 max_load_end = end;
             }
-            // Match segment by page-aligned file offset to derive base address.
-            if base_addr.is_none()
+            // Match segment by page-aligned file offset to derive the ET_DYN relocation offset.
+            if e_type == ET_DYN
+                && relocation_offset.is_none()
                 && align_down(p_offset, PAGE_SIZE) == align_down(file_offset, PAGE_SIZE)
             {
-                base_addr = Some(mapped_addr.wrapping_sub(p_vaddr.trunc()));
+                relocation_offset =
+                    Some(mapped_addr.wrapping_sub(align_down(p_vaddr.trunc(), PAGE_SIZE)));
             }
         }
 
         if max_load_end == 0 {
-            return; // No PT_LOAD segments
+            return ElfPatchInit::Untracked; // No PT_LOAD segments
         }
-
-        // Check if file is pre-patched by reading the last 32 bytes for magic
-        let (pre_patched, tramp_file_offset, tramp_vaddr, tramp_file_size) =
-            self.check_trampoline_magic(fd);
 
         // Compute the trampoline virtual address.
         // - Pre-patched: use the exact address from the trampoline header (the
@@ -643,67 +676,100 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         // - Unpatched: place it just past the highest PT_LOAD end (this is just
         //   a hint — validated by the ±2GB distance check with trap fallback).
         // For ET_DYN, virtual addresses are relative to the load base.
-        let trampoline_vaddr = if pre_patched {
-            if e_type == ET_DYN {
-                let Some(base) = base_addr else {
-                    panic!(
-                        "fatal: pre-patched ET_DYN binary but cannot determine load base address"
+        let (pre_patched, trampoline_file_offset, trampoline_file_size, trampoline_addr) =
+            match self.read_trampoline_layout(&fd.0) {
+                Err(error) => {
+                    litebox_util_log::debug!(
+                        file_offset:? = file_offset, error:? = error;
+                        "malformed LiteBox trampoline"
                     );
-                };
-                let vaddr: usize = tramp_vaddr.trunc();
-                base + vaddr
-            } else {
-                tramp_vaddr.trunc()
-            }
-        } else {
-            let base = if e_type == ET_DYN {
-                base_addr.unwrap_or(mapped_addr)
-            } else {
-                0
+                    return ElfPatchInit::Malformed;
+                }
+                // Zero-sized trampoline
+                Ok(Some(layout)) if layout.size == 0 => (true, layout.file_offset, 0, 0),
+                Ok(Some(layout)) => {
+                    let relocation_offset = if e_type == ET_DYN {
+                        let Some(relocation_offset) = relocation_offset else {
+                            litebox_util_log::debug!(
+                                file_offset:? = file_offset, mapped_addr:? = mapped_addr;
+                                "pre-patched ET_DYN load base is unknown for this mapping"
+                            );
+                            return ElfPatchInit::MissingLoadBase;
+                        };
+                        relocation_offset
+                    } else {
+                        0
+                    };
+                    let addr = relocation_offset.wrapping_add(layout.vaddr);
+                    if layout.vaddr >= Platform::TASK_ADDR_MAX
+                        || layout
+                            .size
+                            .checked_next_multiple_of(PAGE_SIZE)
+                            .and_then(|len| addr.checked_add(len))
+                            .is_none_or(|end| end > Platform::TASK_ADDR_MAX)
+                    {
+                        litebox_util_log::debug!(
+                            relocation_offset:? = relocation_offset, layout:? = layout;
+                            "pre-patched trampoline range is invalid"
+                        );
+                        return ElfPatchInit::Malformed;
+                    }
+                    (true, layout.file_offset, layout.size, addr)
+                }
+                Ok(None) => {
+                    let relocation_offset = if e_type == ET_DYN {
+                        relocation_offset.unwrap_or(mapped_addr)
+                    } else {
+                        0
+                    };
+                    let max_end: usize = max_load_end.trunc();
+                    let Some(addr) = max_end
+                        .checked_next_multiple_of(PAGE_SIZE)
+                        .map(|end| relocation_offset.wrapping_add(end))
+                    else {
+                        return ElfPatchInit::Untracked;
+                    };
+                    (false, 0, 0, addr)
+                }
             };
-            let max_end: usize = max_load_end.trunc();
-            base + max_end.next_multiple_of(PAGE_SIZE)
-        };
 
-        // Insert under lock (re-check for races).
-        let mut cache = self.global.elf_patch_cache.lock();
-        cache.entry(fd).or_insert(ElfPatchState {
-            pre_patched,
-            trampoline_file_offset: tramp_file_offset,
-            trampoline_file_size: tramp_file_size.trunc(),
-            trampoline_addr: trampoline_vaddr,
-            trampoline_cursor: 0,
-            trampoline_mapped: false,
-            trampoline_mapped_len: 0,
-            runtime_patches_committed: false,
-            file_mappings: BTreeSet::new(),
-            patched_ranges: BTreeSet::new(),
-        });
+        cache.insert(
+            fd.clone(),
+            ElfPatchState {
+                pre_patched,
+                trampoline_file_offset,
+                trampoline_file_size,
+                trampoline_addr,
+                trampoline_cursor: 0,
+                trampoline_mapped: false,
+                trampoline_mapped_len: 0,
+                runtime_patches_committed: false,
+                file_mappings: BTreeSet::new(),
+                patched_ranges: BTreeSet::new(),
+            },
+        );
+        ElfPatchInit::Ready
     }
 
-    /// Check if a file has the LITEBOX trampoline magic at its tail.
-    /// Returns (is_pre_patched, file_offset, vaddr, trampoline_size).
-    fn check_trampoline_magic(&self, fd: i32) -> (bool, u64, u64, u64) {
-        const HEADER_SIZE: usize = 32; // TrampolineHeader64: magic(8) + file_offset(8) + vaddr(8) + size(8)
-        let Ok(stat) = self.sys_fstat(fd) else {
-            return (false, 0, 0, 0);
+    /// Reads the LiteBox trampoline header at the file tail.
+    /// Returns `Ok(None)` if the file is unreadable or carries no LiteBox header.
+    fn read_trampoline_layout(
+        &self,
+        fd: &FileFd<Platform>,
+    ) -> Result<Option<TrampolineLayout>, TrampolineHeaderError> {
+        let files = self.files.borrow();
+        let Ok(stat) = files.fs.fd_file_status(fd) else {
+            return Ok(None);
         };
-        let file_size = stat.st_size;
-        if file_size < HEADER_SIZE {
-            return (false, 0, 0, 0);
+        let Some(header_offset) = stat.size.checked_sub(TRAMPOLINE_HEADER_SIZE) else {
+            return Ok(None);
+        };
+        let mut tail = [0u8; TRAMPOLINE_HEADER_SIZE];
+        match files.fs.read(fd, &mut tail, Some(header_offset)) {
+            Ok(n) if n == TRAMPOLINE_HEADER_SIZE => {}
+            _ => return Ok(None),
         }
-        let mut tail = [0u8; HEADER_SIZE];
-        match self.sys_read(fd, &mut tail, Some(file_size - HEADER_SIZE)) {
-            Ok(n) if n == HEADER_SIZE => {}
-            _ => return (false, 0, 0, 0),
-        }
-        if &tail[0..8] != litebox_syscall_rewriter::TRAMPOLINE_MAGIC {
-            return (false, 0, 0, 0);
-        }
-        let file_offset = u64::from_le_bytes(tail[8..16].try_into().unwrap());
-        let vaddr = u64::from_le_bytes(tail[16..24].try_into().unwrap());
-        let trampoline_size = u64::from_le_bytes(tail[24..32].try_into().unwrap());
-        (true, file_offset, vaddr, trampoline_size)
+        parse_trampoline_header(&tail, header_offset as u64)
     }
 
     /// Apply the trap fallback to a mapped code segment: replace all `syscall`
@@ -770,22 +836,29 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         &self,
         mapped_addr: UserPtrMut<u8>,
         len: usize,
-        fd: i32,
+        fd: &ElfPatchKey<Platform>,
         syscall_entry: usize,
         file_offset: Option<usize>,
     ) -> bool {
         // Initialize patch state if this is the first mmap for this fd.
         // Typically the first mapping is at offset 0 (the ELF header), but
         // some loaders may map an executable segment at a non-zero offset first.
-        if !self.global.elf_patch_cache.lock().contains_key(&fd) {
-            self.init_elf_patch_state(fd, mapped_addr.as_usize(), file_offset.unwrap_or(0));
+        // Executing pre-patched code without its trampoline would fault on the
+        // first rewritten syscall, so both pre-patched failures are fatal here.
+        if let Some(file_offset) = file_offset
+            && matches!(
+                self.try_init_elf_patch_state(fd, mapped_addr.as_usize(), file_offset),
+                ElfPatchInit::MissingLoadBase | ElfPatchInit::Malformed
+            )
+        {
+            return false;
         }
 
         // This lock guards the elf_patch_cache and is held for the entire
         // patching operation. In practice this is fine because the dynamic
         // linker loads shared libraries sequentially.
         let mut cache = self.global.elf_patch_cache.lock();
-        let Some(state) = cache.get_mut(&fd) else {
+        let Some(state) = cache.get_mut(fd) else {
             return true; // No patch state — not an ELF we're tracking
         };
 
@@ -793,7 +866,7 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
             // Pre-patched binary: map the trampoline data from the file.
             if !state.trampoline_mapped && state.trampoline_file_size > 0 {
                 let tramp_addr = state.trampoline_addr;
-                let tramp_len = align_up(state.trampoline_file_size, PAGE_SIZE);
+                let tramp_len = state.trampoline_file_size.next_multiple_of(PAGE_SIZE);
 
                 // Allocate RW region at the trampoline address. Use MAP_FIXED
                 // because the code already contains JMPs to this exact address
@@ -820,7 +893,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                 let mut tramp_data = alloc::vec![0u8; state.trampoline_file_size];
                 let file_off = state.trampoline_file_offset.trunc();
                 let tramp_ptr = UserPtrMut::<u8>::from_usize(tramp_addr);
-                match self.sys_read(fd, &mut tramp_data, Some(file_off)) {
+                match self
+                    .files
+                    .borrow()
+                    .fs
+                    .read(&fd.0, &mut tramp_data, Some(file_off))
+                {
                     Ok(n) if n == tramp_data.len() => {}
                     _ => {
                         let _ = self.sys_munmap_raw(tramp_ptr, tramp_len);
@@ -937,11 +1015,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
 
         let restore_trampoline_rx = |task: &Self, state: &ElfPatchState| {
             if state.trampoline_mapped_len > 0 {
-                let _ = task.sys_mprotect_raw(
+                task.sys_mprotect_raw(
                     UserPtrMut::<u8>::from_usize(state.trampoline_addr),
                     state.trampoline_mapped_len,
                     ProtFlags::PROT_READ | ProtFlags::PROT_EXEC,
-                );
+                )
+                .expect("fatal: failed to restore trampoline to RX");
             }
         };
 
@@ -1012,7 +1091,12 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
                     restore_trampoline_rx(self, state);
                     return true;
                 };
-                let tramp_pages_needed = align_up(new_cursor, PAGE_SIZE);
+                let Some(tramp_pages_needed) = new_cursor.checked_next_multiple_of(PAGE_SIZE)
+                else {
+                    self.apply_trap_fallback(mapped_addr, len, true);
+                    restore_trampoline_rx(self, state);
+                    return true;
+                };
                 if tramp_pages_needed > state.trampoline_mapped_len {
                     let extra_start = state.trampoline_addr + state.trampoline_mapped_len;
                     let extra_len = tramp_pages_needed - state.trampoline_mapped_len;
@@ -1092,21 +1176,21 @@ impl<Platform: ShimPlatform, FS: ShimFS> Task<Platform, FS> {
         }
 
         // Restore the code segment to RX.
-        let _ = self.sys_mprotect_raw(
+        self.sys_mprotect_raw(
             mapped_addr,
             len,
             ProtFlags::PROT_READ | ProtFlags::PROT_EXEC,
-        );
+        )
+        .expect("fatal: failed to restore code segment to RX");
         restore_trampoline_rx(self, state);
         true
     }
 
     /// Finalize the ELF patching state for `fd`.
     ///
-    /// Removes the cache entry (preventing stale state if the fd is reused)
-    /// and unmaps any trampoline that was allocated but never used.
-    pub(crate) fn finalize_elf_patch(&self, fd: i32) {
-        let state = self.global.elf_patch_cache.lock().remove(&fd);
+    /// Removes the cache entry and unmaps any trampoline that was allocated but never used.
+    pub(crate) fn finalize_elf_patch(&self, fd: Arc<FileFd<Platform>>) {
+        let state = self.global.elf_patch_cache.lock().remove(&ElfPatchKey(fd));
         if let Some(state) = state
             && state.trampoline_mapped
             && !state.pre_patched
@@ -1133,6 +1217,32 @@ mod tests {
 
     use crate::syscalls::tests::TestPlatform as Platform;
     use crate::{UserPtrMut, syscalls::tests::init_platform};
+
+    #[test]
+    fn brk_respects_initial_break_and_shrinks_within_current_page() {
+        let task = init_platform(None);
+        let initial = 0x4000_0123;
+        let below_initial = 0x4000_0042;
+        let grown = 0x4000_0321;
+        let requested = 0x4000_0246;
+        task.global.mm.set_initial_brk(initial);
+
+        assert_eq!(
+            task.sys_brk(UserPtrMut::from_usize(below_initial)),
+            Ok(initial)
+        );
+        assert_eq!(
+            task.sys_brk(UserPtrMut::from_usize(usize::MAX)),
+            Ok(initial)
+        );
+        assert_eq!(task.sys_brk(UserPtrMut::from_usize(0)), Ok(initial));
+        assert_eq!(task.sys_brk(UserPtrMut::from_usize(grown)), Ok(grown));
+        assert_eq!(
+            task.sys_brk(UserPtrMut::from_usize(requested)),
+            Ok(requested)
+        );
+        assert_eq!(task.sys_brk(UserPtrMut::from_usize(0)), Ok(requested));
+    }
 
     #[test]
     fn test_anonymous_mmap() {
@@ -1164,6 +1274,18 @@ mod tests {
             .unwrap();
         let fd = i32::try_from(fd).unwrap();
         assert_eq!(task.sys_write(fd, content, None).unwrap(), content.len());
+        assert_eq!(
+            task.sys_mmap(
+                0,
+                usize::MAX - super::PAGE_SIZE + 1,
+                ProtFlags::PROT_READ,
+                MapFlags::MAP_PRIVATE,
+                fd,
+                0,
+            )
+            .unwrap_err(),
+            Errno::ENOMEM
+        );
         let addr = task
             .sys_mmap(
                 0,
@@ -1335,67 +1457,61 @@ mod tests {
     #[test]
     fn test_collision_with_global_allocator() {
         let task = init_platform(None);
-        let platform = task.global.platform;
+        #[cfg(target_os = "linux")]
+        let external_platform = Platform::new(None);
+        #[cfg(target_os = "windows")]
+        let external_platform = Platform::new();
         let mut data = alloc::vec::Vec::new();
-        // Find an address that is allocated to the global allocator but not in reserved regions.
-        // LiteBox's page manager is not aware of the global allocator's allocations.
+        let mut count = 0;
+        // Model an external allocator allocation that LiteBox's page manager does not track.
         let addr = loop {
-            #[allow(
-                unused_variables,
-                reason = "the following features are mutually exclusive"
-            )]
-            #[cfg(target_os = "windows")]
+            assert!(
+                count < 100,
+                "Failed to find a suitable address after 100 attempts"
+            );
+            count += 1;
             let addr = {
-                let buf = alloc::vec::Vec::<u8>::with_capacity(0x10_0000);
-                let addr = buf.as_ptr() as usize;
-                data.push(buf);
-                addr
-            };
-            #[cfg(target_os = "linux")]
-            let addr = {
-                let addr = unsafe {
-                    libc::mmap(
-                        core::ptr::null_mut(),
-                        0x10_000,
-                        libc::PROT_READ | libc::PROT_WRITE,
-                        libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                        -1,
-                        0,
+                use litebox::platform::page_mgmt::{
+                    AllocationDirection, FixedAddressBehavior, MemoryRegionPermissions,
+                    PageReservation as _,
+                };
+
+                let task_addr_min = <Platform as PageManagementProvider<4096>>::TASK_ADDR_MIN;
+                let reservation_alignment =
+                    <Platform as PageManagementProvider<4096>>::RESERVATION_ALIGNMENT;
+                let suggested_start = task_addr_min + count * reservation_alignment;
+                // SAFETY: The hint is aligned and within task bounds; no mappings are replaced.
+                let reservation = unsafe {
+                    <Platform as PageManagementProvider<4096>>::reserve_and_commit_pages(
+                        external_platform,
+                        core::iter::empty,
+                        suggested_start..suggested_start + 0x1000,
+                        MemoryRegionPermissions::READ | MemoryRegionPermissions::WRITE,
+                        false,
+                        false,
+                        FixedAddressBehavior::Hint(AllocationDirection::TopDown),
                     )
-                } as usize;
-                data.push(alloc::vec::Vec::<u8>::from(unsafe {
-                    core::slice::from_raw_parts(addr as *const u8, 0x10_000)
-                }));
-                addr
+                }
+                .unwrap();
+                let allocation = reservation.range().start;
+                data.push(reservation);
+                allocation
             };
 
-            let mut included = false;
-            for r in <crate::syscalls::tests::TestPlatform as PageManagementProvider<
-                4096,
-            >>::reserved_pages(platform)
-            {
-                if r.contains(&addr) {
-                    included = true;
-                    break;
+            // Also ensure that [addr - 0x1000, addr) is available, which is needed in the test below.
+            if let Ok(ptr) = task.sys_mmap(
+                addr - 0x1000,
+                0x1000,
+                ProtFlags::PROT_READ,
+                MapFlags::MAP_PRIVATE | MapFlags::MAP_ANON,
+                -1,
+                0,
+            ) {
+                if ptr.as_usize() != addr - 0x1000 {
+                    task.sys_munmap(ptr, 0x1000).unwrap();
+                    continue;
                 }
-            }
-
-            if !included {
-                // Also ensure that [addr - 0x1000, addr) is available, which is needed in the test below.
-                if let Ok(ptr) = task.sys_mmap(
-                    addr - 0x1000,
-                    0x1000,
-                    ProtFlags::PROT_READ,
-                    MapFlags::MAP_PRIVATE | MapFlags::MAP_ANON,
-                    -1,
-                    0,
-                ) {
-                    if ptr.as_usize() != addr - 0x1000 {
-                        task.sys_munmap(ptr, 0x1000).unwrap();
-                        continue;
-                    }
-                    break addr;
-                }
+                break addr;
             }
         };
 
@@ -1413,7 +1529,8 @@ mod tests {
         assert_ne!(res.as_usize(), 0);
         assert_ne!(res.as_usize(), addr);
 
-        // grow the mapping without MREMAP_MAYMOVE should fail as the new region collides with the global allocator
+        // Growing without MREMAP_MAYMOVE must fail because the next page belongs to the
+        // independently managed external allocation.
         let err = task
             .sys_mremap(
                 UserPtrMut::from_usize(addr - 0x1000),
@@ -1424,6 +1541,10 @@ mod tests {
             )
             .unwrap_err();
         assert_eq!(err, Errno::ENOMEM);
+
+        task.sys_munmap(res, 0x1000).unwrap();
+        task.sys_munmap(UserPtrMut::from_usize(addr - 0x1000), 0x1000)
+            .unwrap();
     }
 
     #[test]

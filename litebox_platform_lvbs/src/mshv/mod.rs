@@ -12,23 +12,29 @@ pub mod vsm_intercept;
 pub mod vtl1_mem_layout;
 pub mod vtl_switch;
 
-use litebox_common_linux::vmap::{
-    GlobalVmapManager, PhysPageAddrArray, PhysPageMapPermissions, PhysPointerError, VmapManager,
-};
+use crate::mshv::vtl1_mem_layout::PAGE_SIZE;
+use litebox::mm::vmap::{PhysPageAddrArray, PhysPageMapPermissions, PhysPointerError, VmapManager};
+use litebox_common_lvbs::MAX_CORES;
+use modular_bitfield::prelude::*;
+use modular_bitfield::specifiers::{B3, B4, B7, B8, B16, B31, B32, B45, B51, B62};
+use num_enum::{IntoPrimitive, TryFromPrimitive};
 
-/// Provider for MSHV operations authorized to modify protected VTL0 frames.
-struct PrivilegedVmap;
+/// Adapter for mapping and modifying protected VTL0 frames.
+struct PrivilegedVmap<'a, P> {
+    platform: &'a P,
+}
 
-impl<const ALIGN: usize> GlobalVmapManager<ALIGN> for PrivilegedVmap {
-    type Manager = PrivilegedVmap;
-
-    fn manager() -> &'static Self::Manager {
-        &PrivilegedVmap
+impl<'a, P> PrivilegedVmap<'a, P> {
+    /// Mint the protection-bypassing mapper.
+    fn mint(platform: &'a P) -> Self {
+        Self { platform }
     }
 }
 
-unsafe impl<const ALIGN: usize> VmapManager<ALIGN> for PrivilegedVmap {
-    type MapInfo = crate::LvbsPhysPageMapInfo;
+unsafe impl<const ALIGN: usize, P: VmapManager<ALIGN>> VmapManager<ALIGN>
+    for PrivilegedVmap<'_, P>
+{
+    type MapInfo = P::MapInfo;
 
     unsafe fn vmap(
         &self,
@@ -37,7 +43,7 @@ unsafe impl<const ALIGN: usize> VmapManager<ALIGN> for PrivilegedVmap {
     ) -> Result<Self::MapInfo, PhysPointerError> {
         // SAFETY: callers uphold the raw mapping contract. This provider is used only for
         // writes whose destination the caller has independently authorized.
-        unsafe { crate::platform_low().vmap_privileged(pages, perms) }
+        unsafe { self.platform.vmap_privileged(pages, perms) }
     }
 
     unsafe fn vunmap(
@@ -46,16 +52,11 @@ unsafe impl<const ALIGN: usize> VmapManager<ALIGN> for PrivilegedVmap {
     ) -> Result<(), (PhysPointerError, Self::MapInfo)> {
         // SAFETY: `map_info` came from the same LVBS mapper and has no outstanding uses beyond the
         // physical-pointer guard that is dropping it.
-        unsafe {
-            <crate::host::LvbsLinuxKernel as VmapManager<ALIGN>>::vunmap(
-                crate::platform_low(),
-                map_info,
-            )
-        }
+        unsafe { self.platform.vunmap(map_info) }
     }
 
     fn validate_unowned(&self, pages: &PhysPageAddrArray<ALIGN>) -> Result<(), PhysPointerError> {
-        crate::platform_low().validate_unowned(pages)
+        self.platform.validate_unowned(pages)
     }
 
     unsafe fn protect(
@@ -64,24 +65,23 @@ unsafe impl<const ALIGN: usize> VmapManager<ALIGN> for PrivilegedVmap {
         perms: PhysPageMapPermissions,
     ) -> Result<(), PhysPointerError> {
         // SAFETY: callers uphold `VmapManager::protect`; this forwards unchanged to LVBS.
-        unsafe { crate::platform_low().protect(pages, perms) }
+        unsafe { self.platform.protect(pages, perms) }
     }
 }
 
-type Vtl0PhysConstPtr<T, const ALIGN: usize> =
-    litebox_common_linux::physical_pointers::PhysConstPtr<T, ALIGN, crate::Vmap>;
+type Vtl0PhysConstPtr<'a, T, const ALIGN: usize> =
+    litebox::mm::physical_pointers::PhysConstPtr<'a, crate::host::LvbsLinuxKernel, T, ALIGN>;
 
 /// Mutable VTL0 pointer reserved for callers that have independently validated the destination.
 /// It bypasses ordinary protected-frame access checks and synchronization. Do not use it for other
 /// VTL0 destinations that could enable confused-deputy writes.
-type PrivilegedVtl0PhysMutPtr<T, const ALIGN: usize> =
-    litebox_common_linux::physical_pointers::PhysMutPtr<T, ALIGN, PrivilegedVmap>;
-
-use crate::mshv::vtl1_mem_layout::PAGE_SIZE;
-use litebox_common_lvbs::MAX_CORES;
-use modular_bitfield::prelude::*;
-use modular_bitfield::specifiers::{B3, B4, B7, B8, B16, B31, B32, B45, B51, B62};
-use num_enum::{IntoPrimitive, TryFromPrimitive};
+type PrivilegedVtl0PhysMutPtr<'a, T, const ALIGN: usize> =
+    litebox::mm::physical_pointers::PhysMutPtr<
+        'a,
+        PrivilegedVmap<'a, crate::host::LvbsLinuxKernel>,
+        T,
+        ALIGN,
+    >;
 
 pub const HV_HYPERCALL_REP_COMP_MASK: u64 = 0xfff_0000_0000;
 pub const HV_HYPERCALL_REP_COMP_OFFSET: u32 = 32;
@@ -104,7 +104,11 @@ pub const HV_X64_MSR_SIEFP: u32 = 0x_4000_0082;
 pub const HV_X64_MSR_SIEFP_ENABLE: u32 = 0x_0000_0001;
 pub const HV_X64_MSR_SIMP: u32 = 0x_4000_0083;
 pub const HV_X64_MSR_SIMP_ENABLE: u32 = 0x_0000_0001;
+pub const HV_X64_MSR_EOM: u32 = 0x_4000_0084;
 pub const HV_X64_MSR_SINT0: u32 = 0x_4000_0090;
+
+/// `HvMessageHeader::message_flags`: a message is queued; write EOM after freeing.
+pub const HV_MESSAGE_FLAG_PENDING: u8 = 1 << 0;
 
 // Partition reference counter and synthetic timer 0 (STIMER0).
 pub const HV_X64_MSR_TIME_REF_COUNT: u32 = 0x_4000_0020;
@@ -115,6 +119,7 @@ pub const HV_X64_MSR_STIMER0_COUNT: u32 = 0x_4000_00b1;
 pub const HV_STIMER_CONFIG_ENABLE: u64 = 1 << 0;
 pub const HV_STIMER_CONFIG_DIRECT_MODE: u64 = 1 << 12;
 pub const HV_STIMER_CONFIG_VECTOR_SHIFT: u32 = 4; // ApicVector occupies bits 4..=11
+pub const HV_STIMER_CONFIG_SINTX_SHIFT: u32 = 16; // SINTx occupies bits 16..=19
 
 pub const HYPERVISOR_CALLBACK_VECTOR: u8 = 0xf3;
 
@@ -126,6 +131,7 @@ pub const HYPERV_HYPERVISOR_PRESENT_BIT: u32 = 0x_8000_0000;
 
 // `HYPERV_CPUID_FEATURES` partition privilege / feature bits.
 pub const HV_FEATURE_REFERENCE_COUNTER: u32 = 1 << 1; // EAX[1]
+pub const HV_FEATURE_SYNIC: u32 = 1 << 2; // EAX[2]
 pub const HV_FEATURE_SYNTHETIC_TIMER: u32 = 1 << 3; // EAX[3]
 pub const HV_FEATURE_STIMER_DIRECT: u32 = 1 << 19; // EDX[19]
 

@@ -32,20 +32,18 @@ pub(super) fn pc(ctx: &PtRegs) -> usize {
     ctx.rip
 }
 
-pub(super) fn get_signal_frame(sp: usize, _action: &SigAction) -> usize {
+pub(super) fn get_signal_frame(sp: usize, _action: &SigAction) -> Option<usize> {
     let mut frame_addr = sp;
 
     // Skip the redzone.
-    frame_addr = frame_addr.wrapping_sub(128);
+    frame_addr = frame_addr.checked_sub(128)?;
 
     // Space for the signal frame.
-    frame_addr = frame_addr.wrapping_sub(core::mem::size_of::<SignalFrame>());
+    frame_addr = frame_addr.checked_sub(core::mem::size_of::<SignalFrame>())?;
 
     // Align the frame (offset by 8 bytes for return address)
     frame_addr &= !15;
-    frame_addr = frame_addr.wrapping_sub(8);
-
-    frame_addr
+    frame_addr.checked_sub(8)
 }
 
 impl<Platform: ShimPlatform> SignalState<Platform> {
@@ -113,7 +111,8 @@ impl<Platform: ShimPlatform> SignalState<Platform> {
         ctx.rsi = frame_addr.wrapping_add(offset_of!(SignalFrame, siginfo));
         ctx.rdx = frame_addr.wrapping_add(offset_of!(SignalFrame, ucontext));
         ctx.rax = 0;
-        ctx.eflags &= !litebox_common_linux::arch::EFLAGS_DF;
+        let direction_flag: usize = litebox::arch::x86_64::RFlags::DF.bits().trunc();
+        ctx.eflags &= !direction_flag;
         Ok(())
     }
 }

@@ -13,8 +13,8 @@ use crate::LiteBox;
 use crate::sync::RawSyncPrimitivesProvider;
 
 use super::backend::{
-    Backend, BackendHandles, DirHandle, FileHandle, HandleRef, PermissionCheck, Permissioned,
-    SeekBehavior, WalkOutcome, WalkStopReason, WalkingDirHandle,
+    Backend, BackendHandles, CreationMetadata, DirHandle, FileHandle, HandleRef, PermissionCheck,
+    Permissioned, SeekBehavior, WalkOutcome, WalkStopReason, WalkingDirHandle,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -198,7 +198,9 @@ where
                 return Ok(WalkOutcome {
                     components: vec![],
                     last: WalkingDirHandle::from_typed::<Self>(from),
-                    stop_reason: WalkStopReason::StoppedAtNonDirectory,
+                    stop_reason: WalkStopReason::StoppedAtNonDirectory {
+                        file_type: FileType::CharacterDevice,
+                    },
                 });
             }
             return Err(WalkError::PathError(PathError::NoSuchFileOrDirectory));
@@ -208,6 +210,10 @@ where
             last: WalkingDirHandle::from_typed::<Self>(from),
             stop_reason: WalkStopReason::CompleteDirectory,
         })
+    }
+
+    fn read_link_at(&self, _dir: &WalkingDirHandle<'_>, _name: &str) -> Result<String, WalkError> {
+        Err(PathError::InvalidPathname.into())
     }
 
     fn owned_dir_at(
@@ -359,12 +365,17 @@ where
         &self,
         _dir: DirHandle,
         _name: &str,
-        _mode: Mode,
+        _metadata: CreationMetadata,
     ) -> Result<FileHandle, OpenError> {
         Err(OpenError::ReadOnlyFileSystem)
     }
 
-    fn mkdir_at(&self, _dir: DirHandle, _name: &str, _mode: Mode) -> Result<DirHandle, MkdirError> {
+    fn mkdir_at(
+        &self,
+        _dir: DirHandle,
+        _name: &str,
+        _metadata: CreationMetadata,
+    ) -> Result<DirHandle, MkdirError> {
         Err(MkdirError::ReadOnlyFileSystem)
     }
 

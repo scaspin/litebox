@@ -17,8 +17,8 @@ use crate::{
 
 use alloc::vec::Vec;
 use hashbrown::HashSet;
+use litebox::mm::vmap::PhysPageAddr;
 use litebox::utils::TruncateExt;
-use litebox_common_linux::vmap::PhysPageAddr;
 use litebox_common_lvbs::{
     HekiKdataType, HekiKernelInfo, HekiKexecType, HekiPage, HekiPatch, KEXEC_SEGMENT_MAX, Kimage,
     MemAttr, ModMemType, PAGE_SIZE, ReservationStatus, VsmError, Vtl0Gate, Vtl0PrivilegedWrite,
@@ -558,11 +558,15 @@ impl<P: Vtl0Gate> Heki<P> {
                         return Err(VsmError::KexecImageSegmentsInvalid);
                     }
                     let mut segment_ranges = Vec::new();
-                    for i in 0..usize::try_from(kimage.nr_segments).unwrap_or(0) {
-                        VirtAddr::try_new(kimage.segment[i].buf)
+                    for segment in kimage
+                        .segment
+                        .iter()
+                        .take(usize::try_from(kimage.nr_segments).unwrap_or(0))
+                    {
+                        VirtAddr::try_new(segment.buf)
                             .map_err(|_| VsmError::InvalidVirtualAddress)?;
-                        let pa = kimage.segment[i].mem;
-                        if let Some(epa) = pa.checked_add(kimage.segment[i].memsz) {
+                        let pa = segment.mem;
+                        if let Some(epa) = pa.checked_add(segment.memsz) {
                             segment_ranges.push(KexecMemoryRange::new(pa, epa)?);
                         } else {
                             return Err(VsmError::KexecSegmentRangeInvalid);

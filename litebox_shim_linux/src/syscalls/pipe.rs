@@ -10,14 +10,14 @@
 use core::num::NonZero;
 
 use litebox::{
-    event::{IOPollable, wait::WaitContext},
+    event::wait::WaitContext,
     fd::MetadataError,
     fs::{Mode, OFlags},
     pipes::{Flags, HalfPipeType, PipeFd},
 };
 use litebox_common_linux::{FileDescriptorFlags, InodeType, errno::Errno};
 
-use crate::{GlobalState, ShimFS, ShimPlatform};
+use crate::{GlobalState, ShimPlatform};
 
 const DEFAULT_PIPE_BUF_SIZE: usize = 1024 * 1024;
 
@@ -38,7 +38,7 @@ pub(crate) struct LinuxPipeEnds<Platform: ShimPlatform> {
     pub(crate) writer: PipeFd<Platform>,
 }
 
-impl<Platform: ShimPlatform, FS: ShimFS> GlobalState<Platform, FS> {
+impl<Platform: ShimPlatform> GlobalState<Platform> {
     pub(crate) fn create_linux_pipe(
         &self,
         flags: OFlags,
@@ -146,14 +146,6 @@ impl<Platform: ShimPlatform, FS: ShimFS> GlobalState<Platform, FS> {
             HalfPipeType::ReceiverHalf => Mode::RUSR,
         };
         Ok(read_write_mode.bits() | InodeType::NamedPipe as u32)
-    }
-
-    pub(crate) fn with_linux_pipe_iopollable<R>(
-        &self,
-        fd: &PipeFd<Platform>,
-        f: impl FnOnce(&dyn IOPollable) -> R,
-    ) -> Result<R, Errno> {
-        self.pipes.with_iopollable(fd, f).map_err(Errno::from)
     }
 }
 

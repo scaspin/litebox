@@ -5,8 +5,8 @@ extern crate std;
 
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::io::{Read as _, Write as _};
-use std::net::{TcpListener, TcpStream};
 use std::path::Path;
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
 
 use crate::fs::errors::{
     FileStatusError, MkdirError, OpenError, ReadDirError, ReadError, RmdirError, SeekError,
@@ -14,7 +14,7 @@ use crate::fs::errors::{
 };
 use crate::fs::inode_allocator::InodeAllocator;
 use crate::fs::resolver::Resolver;
-use crate::fs::{FileSystem as _, Mode, OFlags};
+use crate::fs::{Mode, OFlags};
 use crate::platform::mock::MockPlatform;
 
 use super::{NineP, transport};
@@ -40,147 +40,78 @@ fn attach<T: transport::Read + transport::Write>(
     .expect("failed to create 9P filesystem")
 }
 
-/// A wrapper around `TcpStream` that implements the litebox 9P transport traits.
-struct TcpTransport {
-    stream: TcpStream,
-}
-
-impl TcpTransport {
-    fn connect(addr: &str) -> Self {
-        let stream = TcpStream::connect(addr).expect("failed to connect to 9P server");
-        Self { stream }
-    }
-}
-
-impl transport::Read for TcpTransport {
-    fn read(&mut self, buf: &mut [u8]) -> Result<usize, transport::ReadError> {
-        self.stream.read(buf).map_err(|_| transport::ReadError)
-    }
-}
-
-impl transport::Write for TcpTransport {
-    fn write(&mut self, buf: &[u8]) -> Result<usize, transport::WriteError> {
-        self.stream.write(buf).map_err(|_| transport::WriteError)
-    }
-}
-
 // ---------------------------------------------------------------------------
 // diod server management
 // ---------------------------------------------------------------------------
 
-/// Find a free TCP port by binding to port 0.
-fn find_free_port() -> u16 {
-    let listener = TcpListener::bind("127.0.0.1:0").expect("failed to bind to port 0");
-    listener.local_addr().unwrap().port()
-}
-
-/// A running `diod` 9P server instance that exports a temporary directory.
+/// A temporary directory exported over 9P by `diod`.
+///
+/// Each [`DiodServer::connect`] serves the export through its own `diod`
+/// process over that process's stdin and stdout, so concurrent tests never
+/// contend for ports.
 struct DiodServer {
-    child: std::process::Child,
-    port: u16,
-    _export_dir: tempfile::TempDir,
-    export_path: std::path::PathBuf,
+    export_dir: tempfile::TempDir,
 }
 
 impl DiodServer {
-    /// Maximum number of attempts to start `diod` on a free port.
-    const MAX_START_ATTEMPTS: usize = 5;
-
-    /// Start a new `diod` server exporting a fresh temporary directory.
-    ///
-    /// Retries with a new port if `diod` fails to bind (e.g., due to a
-    /// TOCTOU race between [`find_free_port`] releasing the port and `diod`
-    /// binding to it).
+    /// Create a fresh temporary directory to export.
     fn start() -> Self {
         let export_dir = tempfile::tempdir().expect("failed to create temp dir");
-        let export_path = export_dir.path().to_path_buf();
-
-        for attempt in 0..Self::MAX_START_ATTEMPTS {
-            let port = find_free_port();
-
-            let mut child = std::process::Command::new("diod")
-                .args([
-                    "--foreground",
-                    "--no-auth",
-                    "--export",
-                    export_dir.path().to_str().unwrap(),
-                    "--listen",
-                    &std::format!("127.0.0.1:{port}"),
-                    "--nwthreads",
-                    "1",
-                    "-d",
-                    "100000",
-                ])
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .expect("failed to start diod – is it installed? (`apt install diod`)");
-
-            // Poll until the server is accepting connections or has exited.
-            let ready = Self::wait_until_ready(&mut child, port);
-            if ready {
-                return Self {
-                    child,
-                    port,
-                    _export_dir: export_dir,
-                    export_path,
-                };
-            }
-
-            // The server failed to start (e.g., port already in use). Clean
-            // up and retry with a different port.
-            let _ = child.kill();
-            let _ = child.wait();
-            if attempt + 1 < Self::MAX_START_ATTEMPTS {
-                std::eprintln!(
-                    "diod failed to bind to port {port}, retrying ({}/{})…",
-                    attempt + 1,
-                    Self::MAX_START_ATTEMPTS,
-                );
-            }
-        }
-
-        panic!(
-            "failed to start diod after {} attempts",
-            Self::MAX_START_ATTEMPTS,
-        );
+        Self { export_dir }
     }
 
-    /// Wait for `diod` to begin accepting TCP connections on `port`.
-    ///
-    /// Returns `true` if the server is ready, `false` if it exited before
-    /// becoming ready (e.g., because the port was already in use).
-    fn wait_until_ready(child: &mut std::process::Child, port: u16) -> bool {
-        let addr = std::format!("127.0.0.1:{port}");
-        for _ in 0..50 {
-            // If the child already exited, no point waiting further.
-            if let Some(_status) = child.try_wait().ok().flatten() {
-                return false;
-            }
-            if TcpStream::connect(&addr).is_ok() {
-                return true;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(100));
+    /// Start a `diod` process that serves the export over its stdin and stdout.
+    fn connect(&self) -> DiodTransport {
+        let mut diod = Command::new("diod")
+            .args(["--foreground", "--no-auth", "--export"])
+            .arg(self.export_path())
+            .args(["--rfdno", "0", "--wfdno", "1"])
+            .args(["--nwthreads", "1", "-d", "100000"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("failed to start diod – is it installed? (`apt install diod`)");
+        let requests = diod.stdin.take().unwrap();
+        let responses = diod.stdout.take().unwrap();
+        DiodTransport {
+            diod,
+            requests,
+            responses,
         }
-        false
-    }
-
-    /// TCP address of the server (e.g., "127.0.0.1:12345").
-    fn addr(&self) -> std::string::String {
-        std::format!("127.0.0.1:{}", self.port)
     }
 
     /// Path to the exported directory on the host.
     fn export_path(&self) -> &Path {
-        &self.export_path
+        self.export_dir.path()
     }
 }
 
-impl Drop for DiodServer {
+/// A connection to a dedicated `diod` process that implements the litebox 9P
+/// transport traits.
+struct DiodTransport {
+    diod: Child,
+    requests: ChildStdin,
+    responses: ChildStdout,
+}
+
+impl transport::Read for DiodTransport {
+    fn read(&mut self, buf: &mut [u8]) -> Result<usize, transport::ReadError> {
+        self.responses.read(buf).map_err(|_| transport::ReadError)
+    }
+}
+
+impl transport::Write for DiodTransport {
+    fn write(&mut self, buf: &[u8]) -> Result<usize, transport::WriteError> {
+        self.requests.write(buf).map_err(|_| transport::WriteError)
+    }
+}
+
+impl Drop for DiodTransport {
     fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        if let Some(mut stderr) = self.child.stderr.take() {
+        let _ = self.diod.kill();
+        let _ = self.diod.wait();
+        if let Some(mut stderr) = self.diod.stderr.take() {
             let mut output = std::string::String::new();
             let _ = stderr.read_to_string(&mut output);
             if !output.is_empty() {
@@ -197,8 +128,8 @@ impl Drop for DiodServer {
 fn connect_9p(
     litebox: &crate::LiteBox<MockPlatform>,
     server: &DiodServer,
-) -> NinePFs<TcpTransport> {
-    let transport = TcpTransport::connect(&server.addr());
+) -> NinePFs<DiodTransport> {
+    let transport = server.connect();
     Resolver::new(litebox, attach(transport, server))
 }
 
@@ -208,13 +139,19 @@ fn connect_9p(
 
 #[test]
 fn test_nine_p_create_and_read_file() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
 
     // Create a file and write to it
     let fd = fs
-        .open("/hello.txt", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
+        .open(
+            &ctx,
+            "/hello.txt",
+            OFlags::CREAT | OFlags::WRONLY,
+            Mode::RWXU,
+        )
         .expect("failed to create file via 9P");
 
     let data = b"Hello from litebox 9P!";
@@ -231,7 +168,7 @@ fn test_nine_p_create_and_read_file() {
 
     // Read the file back through 9P
     let fd = fs
-        .open("/hello.txt", OFlags::RDONLY, Mode::empty())
+        .open(&ctx, "/hello.txt", OFlags::RDONLY, Mode::empty())
         .expect("failed to open file for reading via 9P");
 
     let mut buf = alloc::vec![0u8; 256];
@@ -243,19 +180,21 @@ fn test_nine_p_create_and_read_file() {
 
 #[test]
 fn test_nine_p_mkdir_and_readdir() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
 
     // Create directories
-    fs.mkdir("/subdir", Mode::RWXU)
+    fs.mkdir(&ctx, "/subdir", Mode::RWXU)
         .expect("failed to mkdir via 9P");
-    fs.mkdir("/subdir/nested", Mode::RWXU)
+    fs.mkdir(&ctx, "/subdir/nested", Mode::RWXU)
         .expect("failed to mkdir nested via 9P");
 
     // Create a file inside the subdirectory
     let fd = fs
         .open(
+            &ctx,
             "/subdir/file.txt",
             OFlags::CREAT | OFlags::WRONLY,
             Mode::RWXU,
@@ -266,7 +205,7 @@ fn test_nine_p_mkdir_and_readdir() {
 
     // Read the root directory
     let fd = fs
-        .open("/", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+        .open(&ctx, "/", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
         .expect("failed to open root dir");
     let entries = fs.read_dir(&fd).expect("failed to readdir root");
     fs.close(&fd).unwrap();
@@ -279,7 +218,12 @@ fn test_nine_p_mkdir_and_readdir() {
 
     // Read the subdirectory
     let fd = fs
-        .open("/subdir", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+        .open(
+            &ctx,
+            "/subdir",
+            OFlags::RDONLY | OFlags::DIRECTORY,
+            Mode::empty(),
+        )
         .expect("failed to open subdir");
     let entries = fs.read_dir(&fd).expect("failed to readdir subdir");
     fs.close(&fd).unwrap();
@@ -297,29 +241,37 @@ fn test_nine_p_mkdir_and_readdir() {
 
 #[test]
 fn test_nine_p_unlink_and_rmdir() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
 
     // Create a file, then delete it
     let fd = fs
-        .open("/to_delete.txt", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
+        .open(
+            &ctx,
+            "/to_delete.txt",
+            OFlags::CREAT | OFlags::WRONLY,
+            Mode::RWXU,
+        )
         .expect("failed to create file");
     fs.close(&fd).unwrap();
 
-    fs.unlink("/to_delete.txt")
+    fs.unlink(&ctx, "/to_delete.txt")
         .expect("failed to unlink file via 9P");
 
     // Verify the file is gone
     assert!(
-        fs.open("/to_delete.txt", OFlags::RDONLY, Mode::empty())
+        fs.open(&ctx, "/to_delete.txt", OFlags::RDONLY, Mode::empty())
             .is_err(),
         "file should no longer exist"
     );
 
     // Create a directory, then remove it
-    fs.mkdir("/to_remove", Mode::RWXU).expect("failed to mkdir");
-    fs.rmdir("/to_remove").expect("failed to rmdir via 9P");
+    fs.mkdir(&ctx, "/to_remove", Mode::RWXU)
+        .expect("failed to mkdir");
+    fs.rmdir(&ctx, "/to_remove")
+        .expect("failed to rmdir via 9P");
 
     // Verify the directory is gone on the host
     assert!(
@@ -330,6 +282,7 @@ fn test_nine_p_unlink_and_rmdir() {
 
 #[test]
 fn test_nine_p_file_status() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
@@ -337,6 +290,7 @@ fn test_nine_p_file_status() {
     // Create a file with known content
     let fd = fs
         .open(
+            &ctx,
             "/status_test.txt",
             OFlags::CREAT | OFlags::WRONLY,
             Mode::RWXU,
@@ -348,7 +302,7 @@ fn test_nine_p_file_status() {
 
     // Check file_status via path
     let status = fs
-        .file_status("/status_test.txt")
+        .file_status(&ctx, "/status_test.txt", true)
         .expect("failed to stat file");
     assert_eq!(
         status.file_type,
@@ -358,8 +312,10 @@ fn test_nine_p_file_status() {
     assert_eq!(status.size, 10, "file size should be 10 bytes");
 
     // Check directory status
-    fs.mkdir("/stat_dir", Mode::RWXU).unwrap();
-    let status = fs.file_status("/stat_dir").expect("failed to stat dir");
+    fs.mkdir(&ctx, "/stat_dir", Mode::RWXU).unwrap();
+    let status = fs
+        .file_status(&ctx, "/stat_dir", true)
+        .expect("failed to stat dir");
     assert_eq!(
         status.file_type,
         crate::fs::FileType::Directory,
@@ -369,20 +325,26 @@ fn test_nine_p_file_status() {
 
 #[test]
 fn test_nine_p_seek_and_partial_read() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
 
     // Write a file with known content
     let fd = fs
-        .open("/seek_test.txt", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
+        .open(
+            &ctx,
+            "/seek_test.txt",
+            OFlags::CREAT | OFlags::WRONLY,
+            Mode::RWXU,
+        )
         .expect("failed to create file");
     fs.write(&fd, b"ABCDEFGHIJ", None).unwrap();
     fs.close(&fd).unwrap();
 
     // Open for reading and seek
     let fd = fs
-        .open("/seek_test.txt", OFlags::RDONLY, Mode::empty())
+        .open(&ctx, "/seek_test.txt", OFlags::RDONLY, Mode::empty())
         .expect("failed to open file for reading");
 
     // Seek to offset 5
@@ -401,13 +363,19 @@ fn test_nine_p_seek_and_partial_read() {
 
 #[test]
 fn test_nine_p_truncate() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
 
     // Write a file
     let fd = fs
-        .open("/trunc_test.txt", OFlags::CREAT | OFlags::RDWR, Mode::RWXU)
+        .open(
+            &ctx,
+            "/trunc_test.txt",
+            OFlags::CREAT | OFlags::RDWR,
+            Mode::RWXU,
+        )
         .expect("failed to create file");
     fs.write(&fd, b"Hello, World!", None).unwrap();
 
@@ -423,6 +391,7 @@ fn test_nine_p_truncate() {
 
 #[test]
 fn test_nine_p_host_files_visible() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
 
@@ -439,7 +408,7 @@ fn test_nine_p_host_files_visible() {
 
     // Read file created on the host through 9P
     let fd = fs
-        .open("/host_file.txt", OFlags::RDONLY, Mode::empty())
+        .open(&ctx, "/host_file.txt", OFlags::RDONLY, Mode::empty())
         .expect("failed to open host file via 9P");
     let mut buf = alloc::vec![0u8; 256];
     let n = fs.read(&fd, &mut buf, None).unwrap();
@@ -449,6 +418,7 @@ fn test_nine_p_host_files_visible() {
     // List host directory through 9P
     let fd = fs
         .open(
+            &ctx,
             "/host_dir",
             OFlags::RDONLY | OFlags::DIRECTORY,
             Mode::empty(),
@@ -465,7 +435,7 @@ fn test_nine_p_host_files_visible() {
 }
 
 // ---------------------------------------------------------------------------
-// Broken-connection transport: wraps TcpTransport and breaks after N writes
+// Broken-connection transport: wraps DiodTransport and breaks after N writes
 // ---------------------------------------------------------------------------
 
 /// A transport wrapper that allows a fixed number of write-message calls to
@@ -475,7 +445,7 @@ fn test_nine_p_host_files_visible() {
 /// Reads are only failed once a write has actually been rejected, so the
 /// response to the last successful write is still received.
 struct BrokenTransport {
-    inner: TcpTransport,
+    inner: DiodTransport,
     /// Number of `write` calls remaining before the connection "breaks".
     remaining_writes: AtomicUsize,
     /// Set to `true` once a write has been rejected.
@@ -485,7 +455,7 @@ struct BrokenTransport {
 impl BrokenTransport {
     /// Create a new `BrokenTransport` that allows `allowed_writes` successful
     /// `write` calls before all I/O starts failing.
-    fn new(inner: TcpTransport, allowed_writes: usize) -> Self {
+    fn new(inner: DiodTransport, allowed_writes: usize) -> Self {
         Self {
             inner,
             remaining_writes: AtomicUsize::new(allowed_writes),
@@ -514,7 +484,7 @@ impl transport::Write for BrokenTransport {
     }
 }
 
-/// Helper: connect to a diod server and build a `FileSystem` backed by
+/// Helper: connect to a diod server and build a `Resolver` backed by
 /// `BrokenTransport` that will break after `allowed_writes` write calls.
 ///
 /// The version handshake and attach each consume one write, so
@@ -526,10 +496,10 @@ fn connect_9p_broken(
     server: &DiodServer,
     allowed_writes: usize,
 ) -> NinePFs<BrokenTransport> {
-    let tcp = TcpTransport::connect(&server.addr());
+    let transport = server.connect();
     Resolver::new(
         litebox,
-        attach(BrokenTransport::new(tcp, allowed_writes), server),
+        attach(BrokenTransport::new(transport, allowed_writes), server),
     )
 }
 
@@ -541,46 +511,62 @@ fn connect_9p_broken(
 /// breaks after the filesystem has been attached.
 #[test]
 fn test_nine_p_broken_open() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     // 2 writes: version + attach. The next write (open's walk) will fail.
     let fs = connect_9p_broken(&litebox, &server, 2);
 
-    let result = fs.open("/anything.txt", OFlags::RDONLY, Mode::empty());
+    let result = fs.open(&ctx, "/anything.txt", OFlags::RDONLY, Mode::empty());
     assert!(matches!(result, Err(OpenError::Io)));
 }
 
 /// Creating a file should fail when the connection is broken.
 #[test]
 fn test_nine_p_broken_create() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p_broken(&litebox, &server, 2);
 
-    let result = fs.open("/new.txt", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU);
+    let result = fs.open(&ctx, "/new.txt", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU);
     assert!(matches!(result, Err(OpenError::Io)));
 }
 
 /// Reading from an fd obtained before the break should fail.
 #[test]
 fn test_nine_p_broken_read() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
 
-    // Pre-create a file via normal connection
+    // A nested path also verifies that the resolution pass batches ordinary components.
     {
         let fs = connect_9p(&litebox, &server);
+        fs.mkdir(&ctx, "/parent", Mode::RWXU).unwrap();
+        fs.mkdir(&ctx, "/parent/nested", Mode::RWXU).unwrap();
         let fd = fs
-            .open("/read_me.txt", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
+            .open(
+                &ctx,
+                "/parent/nested/read_me.txt",
+                OFlags::CREAT | OFlags::WRONLY,
+                Mode::RWXU,
+            )
             .unwrap();
         fs.write(&fd, b"data", None).unwrap();
         fs.close(&fd).unwrap();
     }
 
-    // 4 writes: version + attach + walk + lopen. Then read will fail.
-    let fs = connect_9p_broken(&litebox, &server, 4);
+    // 6 writes: version + attach + resolution walk + clunk + open walk + lopen.
+    // Then read will fail.
+    let fs = connect_9p_broken(&litebox, &server, 6);
     let fd = fs
-        .open("/read_me.txt", OFlags::RDONLY, Mode::empty())
+        .open(
+            &ctx,
+            "/parent/nested/read_me.txt",
+            OFlags::RDONLY,
+            Mode::empty(),
+        )
         .expect("open should succeed before break");
 
     let mut buf = alloc::vec![0u8; 64];
@@ -591,14 +577,20 @@ fn test_nine_p_broken_read() {
 /// Writing to an fd obtained before the break should fail.
 #[test]
 fn test_nine_p_broken_write() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
 
-    // 5 writes: version + attach + walk (which reports the file as missing) + the clone of the
-    // parent directory's fid + create. Then write will fail.
-    let fs = connect_9p_broken(&litebox, &server, 5);
+    // 6 writes: version + attach + resolution walk + open walk (both report the missing file)
+    // + the clone of the parent directory's fid + create. Then write will fail.
+    let fs = connect_9p_broken(&litebox, &server, 6);
     let fd = fs
-        .open("/write_me.txt", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
+        .open(
+            &ctx,
+            "/write_me.txt",
+            OFlags::CREAT | OFlags::WRONLY,
+            Mode::RWXU,
+        )
         .expect("create should succeed before break");
 
     let result = fs.write(&fd, b"data", None);
@@ -608,24 +600,26 @@ fn test_nine_p_broken_write() {
 /// mkdir should fail when the connection is broken.
 #[test]
 fn test_nine_p_broken_mkdir() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p_broken(&litebox, &server, 2);
 
-    let result = fs.mkdir("/broken_dir", Mode::RWXU);
+    let result = fs.mkdir(&ctx, "/broken_dir", Mode::RWXU);
     assert!(matches!(result, Err(MkdirError::Io)));
 }
 
 /// readdir should fail when the connection breaks during the directory read.
 #[test]
 fn test_nine_p_broken_readdir() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
 
     // 4 writes: version + attach + walk + lopen for the directory.
     let fs = connect_9p_broken(&litebox, &server, 4);
     let fd = fs
-        .open("/", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+        .open(&ctx, "/", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
         .expect("open dir should succeed before break");
 
     let result = fs.read_dir(&fd);
@@ -635,6 +629,7 @@ fn test_nine_p_broken_readdir() {
 /// unlink should fail when the connection is broken.
 #[test]
 fn test_nine_p_broken_unlink() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
 
@@ -642,47 +637,55 @@ fn test_nine_p_broken_unlink() {
     {
         let fs = connect_9p(&litebox, &server);
         let fd = fs
-            .open("/to_unlink.txt", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
+            .open(
+                &ctx,
+                "/to_unlink.txt",
+                OFlags::CREAT | OFlags::WRONLY,
+                Mode::RWXU,
+            )
             .unwrap();
         fs.close(&fd).unwrap();
     }
 
     let fs = connect_9p_broken(&litebox, &server, 2);
-    let result = fs.unlink("/to_unlink.txt");
+    let result = fs.unlink(&ctx, "/to_unlink.txt");
     assert!(matches!(result, Err(UnlinkError::Io)));
 }
 
 /// rmdir should fail when the connection is broken.
 #[test]
 fn test_nine_p_broken_rmdir() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
 
     // Pre-create a directory
     {
         let fs = connect_9p(&litebox, &server);
-        fs.mkdir("/to_rmdir", Mode::RWXU).unwrap();
+        fs.mkdir(&ctx, "/to_rmdir", Mode::RWXU).unwrap();
     }
 
     let fs = connect_9p_broken(&litebox, &server, 2);
-    let result = fs.rmdir("/to_rmdir");
+    let result = fs.rmdir(&ctx, "/to_rmdir");
     assert!(matches!(result, Err(RmdirError::Io)));
 }
 
 /// file_status should fail when the connection is broken.
 #[test]
 fn test_nine_p_broken_file_status() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p_broken(&litebox, &server, 2);
 
-    let result = fs.file_status("/");
+    let result = fs.file_status(&ctx, "/", true);
     assert!(matches!(result, Err(FileStatusError::Io)));
 }
 
 /// truncate should fail when the connection breaks after open.
 #[test]
 fn test_nine_p_broken_truncate() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
 
@@ -690,16 +693,22 @@ fn test_nine_p_broken_truncate() {
     {
         let fs = connect_9p(&litebox, &server);
         let fd = fs
-            .open("/to_trunc.txt", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
+            .open(
+                &ctx,
+                "/to_trunc.txt",
+                OFlags::CREAT | OFlags::WRONLY,
+                Mode::RWXU,
+            )
             .unwrap();
         fs.write(&fd, b"some data", None).unwrap();
         fs.close(&fd).unwrap();
     }
 
-    // 4 writes: version + attach + walk + lopen. Then truncate will fail.
-    let fs = connect_9p_broken(&litebox, &server, 4);
+    // 6 writes: version + attach + resolution walk + clunk + open walk + lopen.
+    // Then truncate will fail.
+    let fs = connect_9p_broken(&litebox, &server, 6);
     let fd = fs
-        .open("/to_trunc.txt", OFlags::RDWR, Mode::empty())
+        .open(&ctx, "/to_trunc.txt", OFlags::RDWR, Mode::empty())
         .expect("open should succeed before break");
 
     let result = fs.truncate(&fd, 0, true);
@@ -709,6 +718,7 @@ fn test_nine_p_broken_truncate() {
 /// seek (RelativeToEnd, which requires a getattr) should fail when broken.
 #[test]
 fn test_nine_p_broken_seek() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
 
@@ -716,16 +726,22 @@ fn test_nine_p_broken_seek() {
     {
         let fs = connect_9p(&litebox, &server);
         let fd = fs
-            .open("/to_seek.txt", OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
+            .open(
+                &ctx,
+                "/to_seek.txt",
+                OFlags::CREAT | OFlags::WRONLY,
+                Mode::RWXU,
+            )
             .unwrap();
         fs.write(&fd, b"data", None).unwrap();
         fs.close(&fd).unwrap();
     }
 
-    // 4 writes: version + attach + walk + lopen. Then the getattr for seek will fail.
-    let fs = connect_9p_broken(&litebox, &server, 4);
+    // 6 writes: version + attach + resolution walk + clunk + open walk + lopen.
+    // Then the getattr for seek will fail.
+    let fs = connect_9p_broken(&litebox, &server, 6);
     let fd = fs
-        .open("/to_seek.txt", OFlags::RDONLY, Mode::empty())
+        .open(&ctx, "/to_seek.txt", OFlags::RDONLY, Mode::empty())
         .expect("open should succeed before break");
 
     let result = fs.seek(&fd, -1, crate::fs::SeekWhence::RelativeToEnd);
@@ -736,6 +752,8 @@ fn test_nine_p_broken_seek() {
 fn test_nine_p_deep_path_walk() {
     use core::fmt::Write as _;
 
+    let ctx = crate::fs::resolver::Context::new();
+
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
@@ -745,21 +763,21 @@ fn test_nine_p_deep_path_walk() {
     for i in 0..20 {
         path.push('/');
         write!(path, "d{i}").unwrap();
-        fs.mkdir(&*path, Mode::RWXU)
+        fs.mkdir(&ctx, &path, Mode::RWXU)
             .expect("failed to mkdir deep path component");
     }
 
     // Create a file at the bottom
     let file_path = path.clone() + "/deep_file.txt";
     let fd = fs
-        .open(&*file_path, OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
+        .open(&ctx, &file_path, OFlags::CREAT | OFlags::WRONLY, Mode::RWXU)
         .expect("failed to create file in deep path");
     fs.write(&fd, b"deep content", None).unwrap();
     fs.close(&fd).unwrap();
 
     // Read it back
     let fd = fs
-        .open(&*file_path, OFlags::RDONLY, Mode::empty())
+        .open(&ctx, &file_path, OFlags::RDONLY, Mode::empty())
         .expect("failed to open file in deep path");
     let mut buf = alloc::vec![0u8; 64];
     let n = fs.read(&fd, &mut buf, None).unwrap();
@@ -768,14 +786,16 @@ fn test_nine_p_deep_path_walk() {
 
     // Verify file_status works through the deep path
     let status = fs
-        .file_status(&*file_path)
+        .file_status(&ctx, &file_path, true)
         .expect("failed to stat deep file");
     assert_eq!(status.file_type, crate::fs::FileType::RegularFile);
     assert_eq!(status.size, 12);
 }
 
+#[cfg(target_os = "linux")]
 #[test]
 fn test_nine_p_chmod() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
@@ -783,6 +803,7 @@ fn test_nine_p_chmod() {
     // Create a file
     let fd = fs
         .open(
+            &ctx,
             "/chmod_test.txt",
             OFlags::CREAT | OFlags::WRONLY,
             Mode::RWXU,
@@ -791,7 +812,7 @@ fn test_nine_p_chmod() {
     fs.close(&fd).unwrap();
 
     // Change permissions to read-only for user
-    fs.chmod("/chmod_test.txt", Mode::RUSR)
+    fs.chmod(&ctx, "/chmod_test.txt", Mode::RUSR)
         .expect("chmod failed");
 
     // Verify via host filesystem
@@ -806,7 +827,7 @@ fn test_nine_p_chmod() {
 
     // Also verify via 9P file_status
     let status = fs
-        .file_status("/chmod_test.txt")
+        .file_status(&ctx, "/chmod_test.txt", true)
         .expect("file_status failed");
     assert!(status.mode.contains(Mode::RUSR), "mode should contain RUSR");
     assert!(
@@ -817,6 +838,7 @@ fn test_nine_p_chmod() {
 
 #[test]
 fn test_nine_p_chown() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
@@ -824,6 +846,7 @@ fn test_nine_p_chown() {
     // Create a file
     let fd = fs
         .open(
+            &ctx,
             "/chown_test.txt",
             OFlags::CREAT | OFlags::WRONLY,
             Mode::RWXU,
@@ -833,11 +856,12 @@ fn test_nine_p_chown() {
 
     // Get current ownership
     let status_before = fs
-        .file_status("/chown_test.txt")
+        .file_status(&ctx, "/chown_test.txt", true)
         .expect("file_status failed");
 
     // Change group to the same value (chown to a different uid/gid requires root)
     fs.chown(
+        &ctx,
         "/chown_test.txt",
         Some(status_before.owner.user),
         Some(status_before.owner.group),
@@ -846,7 +870,7 @@ fn test_nine_p_chown() {
 
     // Verify ownership hasn't changed
     let status_after = fs
-        .file_status("/chown_test.txt")
+        .file_status(&ctx, "/chown_test.txt", true)
         .expect("file_status failed after chown");
     assert_eq!(status_after.owner.user, status_before.owner.user);
     assert_eq!(status_after.owner.group, status_before.owner.group);
@@ -854,6 +878,7 @@ fn test_nine_p_chown() {
 
 #[test]
 fn test_nine_p_fd_file_status() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
@@ -861,6 +886,7 @@ fn test_nine_p_fd_file_status() {
     // Create a file with known content
     let fd = fs
         .open(
+            &ctx,
             "/fd_stat_test.txt",
             OFlags::CREAT | OFlags::WRONLY,
             Mode::RWXU,
@@ -871,7 +897,7 @@ fn test_nine_p_fd_file_status() {
 
     // Open the file and check fd_file_status
     let fd = fs
-        .open("/fd_stat_test.txt", OFlags::RDONLY, Mode::empty())
+        .open(&ctx, "/fd_stat_test.txt", OFlags::RDONLY, Mode::empty())
         .expect("failed to open file");
 
     let status = fs.fd_file_status(&fd).expect("fd_file_status failed");
@@ -882,7 +908,7 @@ fn test_nine_p_fd_file_status() {
     fs.close(&fd).unwrap();
 
     let fd = fs
-        .open("/", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
+        .open(&ctx, "/", OFlags::RDONLY | OFlags::DIRECTORY, Mode::empty())
         .expect("failed to open root dir");
     let status = fs
         .fd_file_status(&fd)
@@ -893,6 +919,7 @@ fn test_nine_p_fd_file_status() {
 
 #[test]
 fn test_nine_p_large_read_write() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
@@ -906,7 +933,12 @@ fn test_nine_p_large_read_write() {
         .collect();
 
     let fd = fs
-        .open("/large_test.bin", OFlags::CREAT | OFlags::RDWR, Mode::RWXU)
+        .open(
+            &ctx,
+            "/large_test.bin",
+            OFlags::CREAT | OFlags::RDWR,
+            Mode::RWXU,
+        )
         .expect("failed to create file");
 
     // Write in a loop (the client caps each write to msize - IOHDRSZ)
@@ -922,7 +954,7 @@ fn test_nine_p_large_read_write() {
 
     // Read it all back
     let fd = fs
-        .open("/large_test.bin", OFlags::RDONLY, Mode::empty())
+        .open(&ctx, "/large_test.bin", OFlags::RDONLY, Mode::empty())
         .expect("failed to open file for reading");
 
     let mut read_buf = alloc::vec![0u8; data_size];
@@ -944,12 +976,18 @@ fn test_nine_p_large_read_write() {
 
 #[test]
 fn test_nine_p_explicit_offset_read_write() {
+    let ctx = crate::fs::resolver::Context::new();
     let litebox = crate::LiteBox::new(MockPlatform::new());
     let server = DiodServer::start();
     let fs = connect_9p(&litebox, &server);
 
     let fd = fs
-        .open("/offset_test.txt", OFlags::CREAT | OFlags::RDWR, Mode::RWXU)
+        .open(
+            &ctx,
+            "/offset_test.txt",
+            OFlags::CREAT | OFlags::RDWR,
+            Mode::RWXU,
+        )
         .expect("failed to create file");
 
     // Write "AAAAAAAAAA" at offset 0 using implicit offset
@@ -974,7 +1012,7 @@ fn test_nine_p_explicit_offset_read_write() {
 
     // Now test explicit offset reads
     let fd = fs
-        .open("/offset_test.txt", OFlags::RDONLY, Mode::empty())
+        .open(&ctx, "/offset_test.txt", OFlags::RDONLY, Mode::empty())
         .expect("failed to open for reading");
 
     // Read 5 bytes at explicit offset 5 → "BBBBB"

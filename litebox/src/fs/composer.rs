@@ -10,8 +10,8 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::backend::{
-    Backend, BackendHandles, DirHandle, FileHandle, HandleRef, PermissionCheck, Permissioned,
-    SeekBehavior, WalkOutcome, WalkStopReason, WalkedComponent, WalkingDirHandle,
+    Backend, BackendHandles, CreationMetadata, DirHandle, FileHandle, HandleRef, PermissionCheck,
+    Permissioned, SeekBehavior, WalkOutcome, WalkStopReason, WalkedComponent, WalkingDirHandle,
 };
 use super::errors::{
     ChmodError, ChownError, FileStatusError, MkdirError, OpenError, PathError, ReadDirError,
@@ -19,7 +19,6 @@ use super::errors::{
 };
 use super::inode_allocator::{InodeAllocator, InodeAllocators};
 use super::{DirEntry, FileStatus, FileType, Mode, NodeInfo, OFlags, UserInfo};
-use crate::path::Arg;
 use thiserror::Error;
 
 // XXX(jayb): consider removing this via a runtime reserved device ID?
@@ -36,7 +35,7 @@ pub struct Composer {
 
 /// A [`Composer`] builder.
 pub struct ComposerBuilder {
-    mounts: Vec<(Option<String>, Box<dyn Backend>)>,
+    mounts: Vec<(String, Box<dyn Backend>)>,
     allocators: InodeAllocators,
 }
 
@@ -78,11 +77,7 @@ impl Composer {
 impl ComposerBuilder {
     /// Add a backend mounted at `path`.
     #[must_use]
-    pub fn mount<B: Backend>(
-        self,
-        path: impl Arg,
-        backend: impl FnOnce(InodeAllocator) -> B,
-    ) -> Self {
+    pub fn mount<B: Backend>(self, path: &str, backend: impl FnOnce(InodeAllocator) -> B) -> Self {
         self.mount_nestable(path, |allocators| backend(allocators.next()))
     }
 
@@ -90,13 +85,12 @@ impl ComposerBuilder {
     #[must_use]
     pub fn mount_nestable<B: Backend>(
         mut self,
-        path: impl Arg,
+        path: &str,
         backend: impl FnOnce(&InodeAllocators) -> B,
     ) -> Self {
         // TODO(jayb): Decide whether we need a fallible version of closure-based mount.
         let backend = backend(&self.allocators);
-        self.mounts
-            .push((path.as_rust_str().map(Into::into).ok(), Box::new(backend)));
+        self.mounts.push((path.into(), Box::new(backend)));
         self
     }
 
@@ -109,7 +103,6 @@ impl ComposerBuilder {
         let mut mounts = vec![];
         let mut paths = vec![];
         for (raw, backend) in self.mounts {
-            let raw = raw.ok_or(BuildError::InvalidMountPath)?;
             if !raw.starts_with('/') {
                 return Err(BuildError::InvalidMountPath);
             }
@@ -477,7 +470,7 @@ impl Backend for Composer {
                                         index += walked_len;
                                         current = last;
                                     }
-                                    WalkStopReason::StoppedAtNonDirectory
+                                    WalkStopReason::StoppedAtNonDirectory { .. }
                                     | WalkStopReason::Continue => {
                                         return Ok(WalkOutcome {
                                             components: walked_components,
@@ -498,8 +491,8 @@ impl Backend for Composer {
                         }
                     } else {
                         // TODO(jayb): Decide whether future backends need absolute-ish namespace
-                        // views instead of this mount-root-relative suffix view. POSIX `..` across
-                        // mount roots is also deferred; the resolver normalizes it before walking.
+                        // views instead of this mount-root-relative suffix view. The resolver handles
+                        // `..`, including across mount roots, before walking.
                         let prefix_len = self.mounted_walk_prefix_len(&path, &components[index..]);
                         assert!(prefix_len > 0);
                         let outcome = self.mounts[mount_index]
@@ -522,7 +515,8 @@ impl Backend for Composer {
                                 index += walked_len;
                                 current = last;
                             }
-                            WalkStopReason::StoppedAtNonDirectory | WalkStopReason::Continue => {
+                            WalkStopReason::StoppedAtNonDirectory { .. }
+                            | WalkStopReason::Continue => {
                                 return Ok(WalkOutcome {
                                     components: walked_components,
                                     last: WalkingDirHandle::from_typed::<Self>(last),
@@ -590,6 +584,19 @@ impl Backend for Composer {
                         .into(),
                     )
                 }),
+        }
+    }
+
+    fn read_link_at(&self, dir: &WalkingDirHandle<'_>, name: &str) -> Result<String, WalkError> {
+        match &dir.as_typed::<Self>().inner {
+            ComposerWalkingDirHandleInner::Virtual { .. } => {
+                Err(PathError::NoSuchFileOrDirectory.into())
+            }
+            ComposerWalkingDirHandleInner::Mounted {
+                mount_index,
+                handle,
+                ..
+            } => self.mounts[*mount_index].backend.read_link_at(handle, name),
         }
     }
 
@@ -701,7 +708,7 @@ impl Backend for Composer {
         &self,
         dir: DirHandle,
         name: &str,
-        mode: Mode,
+        metadata: CreationMetadata,
     ) -> Result<FileHandle, OpenError> {
         let dir = dir.into_typed::<Self>();
         match dir.inner {
@@ -714,7 +721,7 @@ impl Backend for Composer {
                 self.checked_child_path(path, name, OpenError::ReadOnlyFileSystem)?;
                 self.mounts[mount_index]
                     .backend
-                    .create_file_at(handle, name, mode)
+                    .create_file_at(handle, name, metadata)
                     .map(|handle| {
                         FileHandle::from_typed::<Self>(ComposerFileHandle {
                             mount_index,
@@ -725,7 +732,12 @@ impl Backend for Composer {
         }
     }
 
-    fn mkdir_at(&self, dir: DirHandle, name: &str, mode: Mode) -> Result<DirHandle, MkdirError> {
+    fn mkdir_at(
+        &self,
+        dir: DirHandle,
+        name: &str,
+        metadata: CreationMetadata,
+    ) -> Result<DirHandle, MkdirError> {
         let dir = dir.into_typed::<Self>();
         match dir.inner {
             ComposerDirHandleInner::Virtual { .. } => Err(MkdirError::ReadOnlyFileSystem),
@@ -737,7 +749,7 @@ impl Backend for Composer {
                 let path = self.checked_child_path(path, name, MkdirError::ReadOnlyFileSystem)?;
                 self.mounts[mount_index]
                     .backend
-                    .mkdir_at(handle, name, mode)
+                    .mkdir_at(handle, name, metadata)
                     .map(|handle| {
                         DirHandle::from_typed::<Self>(
                             ComposerDirHandleInner::Mounted {
