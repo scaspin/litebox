@@ -12,7 +12,8 @@ def finding(root, kind="self-deadlock", family="deadlock", line_hash="h1", state
     return {
         "root_id": root, "family": family, "kind": kind, "detail": "m",
         "location": f"k::f{n}", "line_hash": line_hash, "baseline_state": state,
-        "locations": [{"role": "acquire", "function": "k::f", "at": {"file": "src/a.rs", "line": 9, "col": 14}}],
+        "locations": [{"role": "acquire", "function": "k::f",
+                       "at": {"file": "src/a.rs", "line": 9, "col": 14}}],
         "witness": ["k::f takes m holding m"],
     }
 
@@ -84,7 +85,8 @@ class TriageTest(unittest.TestCase):
         order = [r["root_id"] for r in ranked["roots"]]
         self.assertEqual(order, ["ANT-R-B", "ANT-R-C", "ANT-R-D", "ANT-R-A"])
         tiers = {r["root_id"]: r["tier"] for r in ranked["roots"]}
-        self.assertEqual(tiers, {"ANT-R-B": "act", "ANT-R-C": "review", "ANT-R-D": "review", "ANT-R-A": "noise"})
+        self.assertEqual(tiers, {"ANT-R-B": "act", "ANT-R-C": "review",
+                                 "ANT-R-D": "pending", "ANT-R-A": "noise"})
         self.assertTrue(any("invalid verdict" in p for p in ranked["problems"]))
         self.assertTrue(any("not in the batch" in p for p in ranked["problems"]))
 
@@ -93,7 +95,47 @@ class TriageTest(unittest.TestCase):
         self.run_plan(fs)
         ranked = self.run_rank(fs, {})
         self.assertIsNone(ranked["roots"][0]["verdict"])
-        self.assertTrue(any("no verdicts" in p for p in ranked["problems"]))
+        self.assertEqual(ranked["roots"][0]["tier"], "pending")
+        self.assertTrue(any("not run" in p for p in ranked["problems"]))
+
+    def test_failed_agents_are_reported_not_ranked_as_needing_review(self):
+        fs = [finding("ANT-R-A"), finding("ANT-R-B")]
+        self.run_plan(fs)
+        failed = {"verdicts": [],
+                  "error": "Error: Auto is unavailable for this account; choose a concrete model"}
+        ranked = self.run_rank(fs, {"b001": failed})
+        self.assertEqual({r["tier"] for r in ranked["roots"]}, {"pending"})
+        status = json.loads((self.dir / "out" / "status.json").read_text())
+        self.assertTrue(status["failed"])
+        self.assertIn("Auto is unavailable", status["first_error"])
+        md = (self.dir / "out" / "comment.md").read_text()
+        self.assertIn("Agent triage failed", md)
+        self.assertIn("Auto is unavailable", md)
+        self.assertNotIn("Needs a human", md)
+        self.assertEqual(md.count("root causes ("), 1, "the summary line appears once")
+
+    def test_caches_from_several_runs_are_merged(self):
+        fs = [finding("ANT-R-A"), finding("ANT-R-B")]
+        self.run_plan(fs)
+        self.run_rank(fs, {"b001": [verdict("ANT-R-A")]})
+        first = json.loads((self.dir / "out" / "cache.json").read_text())
+        self.run_rank(fs, {"b001": [verdict("ANT-R-B", "BENIGN", "idempotent")]})
+        second = json.loads((self.dir / "out" / "cache.json").read_text())
+        (self.dir / "c1.json").write_text(json.dumps(first))
+        (self.dir / "c2.json").write_text(json.dumps(second))
+        (self.dir / "report.json").write_text(json.dumps({"findings": fs}))
+        triage.main(["plan", "--report", str(self.dir / "report.json"), "--out", str(self.dir / "plan"),
+                     "--cache", str(self.dir / "c2.json"), "--cache", str(self.dir / "c1.json")])
+        merged = json.loads((self.dir / "plan" / "plan.json").read_text())
+        self.assertEqual(merged["batches"], [], "verdicts from both runs are reused")
+        self.assertEqual(set(merged["cached"]), {"ANT-R-A", "ANT-R-B"})
+
+    def test_capped_runs_take_new_then_severe_roots_first(self):
+        fs = [finding("ANT-R-1", kind="compound-atomicity", family="atomicity"),
+              finding("ANT-R-2"),
+              finding("ANT-R-3", kind="dangling-acquire", family="ordering", state="new")]
+        p = self.run_plan(fs, max_roots=2, batch_size=5)
+        self.assertEqual(p["batches"][0]["roots"], ["ANT-R-3", "ANT-R-2"])
 
     def test_markdown_neutralizes_untrusted_text(self):
         fs = [finding("ANT-R-A")]
@@ -117,6 +159,36 @@ class TriageTest(unittest.TestCase):
         }
         for full, short in cases.items():
             self.assertEqual(triage.short_fn(full), short, full)
+
+    def test_excluded_kinds_are_not_triaged_and_shown_apart(self):
+        fs = [finding("ANT-R-A"), finding("ANT-R-B", kind="compound-atomicity", family="atomicity")]
+        (self.dir / "report.json").write_text(json.dumps({"findings": fs}))
+        triage.main(["plan", "--report", str(self.dir / "report.json"), "--out", str(self.dir / "plan"),
+                     "--exclude-kinds", "compound-atomicity"])
+        p = json.loads((self.dir / "plan" / "plan.json").read_text())
+        self.assertEqual([r for b in p["batches"] for r in b["roots"]], ["ANT-R-A"])
+        self.assertEqual(p["excluded"], ["ANT-R-B"])
+        ranked = self.run_rank(fs, {"b001": [verdict("ANT-R-A")]})
+        tiers = {r["root_id"]: r["tier"] for r in ranked["roots"]}
+        self.assertEqual(tiers, {"ANT-R-A": "act", "ANT-R-B": "excluded"})
+        self.assertIn("Excluded from triage (1)", (self.dir / "out" / "comment.md").read_text())
+
+    def test_dismissed_roots_are_ranked_with_the_rest(self):
+        fs = [finding("ANT-R-A", state="new", n=1), finding("ANT-R-A", state="new", n=2),
+              finding("ANT-R-B", kind="dangling-acquire", family="ordering"),
+              finding("ANT-R-C")]
+        self.run_plan(fs, batch_size=5)
+        ranked = self.run_rank(fs, {"b001": [
+            verdict("ANT-R-A", "FP_ANTELOPE", "alias-conflation", "low"),
+            verdict("ANT-R-B", "TRUE_POSITIVE", "reachable", "low"),
+            verdict("ANT-R-C", "FP_ANTELOPE", "alias-conflation", "high")]})
+        order = [r["root_id"] for r in ranked["roots"]]
+        self.assertEqual(order, ["ANT-R-A", "ANT-R-B", "ANT-R-C"],
+                         "a doubtful dismissal of a new deadlock outranks a weak minor defect")
+        md = (self.dir / "out" / "comment.md").read_text()
+        table = md.split("### Triaged root causes (3)")[1]
+        self.assertNotIn("<details>", table.split("ANT-R-C")[0], "dismissals are not collapsed")
+        self.assertIn("Analyzer noise: FP_ANTELOPE (high, alias-conflation)", md)
 
     def test_cap_limits_agents_per_run(self):
         fs = [finding(f"ANT-R-{i}") for i in range(5)]

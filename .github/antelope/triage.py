@@ -161,24 +161,40 @@ def taxonomy_markdown(tax: dict) -> str:
 # ---------------------------------------------------------------- plan
 
 
+def merged_cache(paths: list[str], pv: str) -> dict[str, dict]:
+    """Verdicts from every given cache written under this prompt version. Keys name the root
+    and the code it was judged at, so verdicts from any branch or run are safe to reuse;
+    earlier paths win (pass the newest first)."""
+    verdicts: dict[str, dict] = {}
+    for path in reversed(paths or []):
+        try:
+            cache = load_json(path)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if isinstance(cache, dict) and cache.get("prompt_version") == pv:
+            verdicts.update(cache.get("verdicts", {}))
+    return verdicts
+
+
 def plan(args) -> int:
     report = load_json(args.report)
     roots = group_roots(findings_of(report))
     pv = prompt_version()
-    cache = load_json(args.cache) if args.cache and pathlib.Path(args.cache).exists() else {}
-    if not isinstance(cache, dict) or cache.get("prompt_version") != pv:
-        cache = {"prompt_version": pv, "verdicts": {}}
+    known = merged_cache(args.cache, pv)
 
-    cached, pending = {}, []
+    exclude = {k.strip() for k in (args.exclude_kinds or "").split(",") if k.strip()}
+    cached, pending, excluded = {}, [], []
     for rid, fs in sorted(roots.items()):
-        key = cache_key(rid, fs, pv)
-        hit = cache["verdicts"].get(key)
+        hit = known.get(cache_key(rid, fs, pv))
         if hit:
             cached[rid] = hit
+        elif fs[0]["kind"] in exclude:
+            excluded.append(rid)
         else:
             pending.append(slim_root(rid, fs))
-    # Newest first, so a capped run spends its agents where a PR changed something.
-    pending.sort(key=lambda r: (not r["new_in_this_change"], r["family"], r["root_id"]))
+    # A capped run spends its agents where a PR changed something, then on the most severe kinds.
+    pending.sort(key=lambda r: (not r["new_in_this_change"], -FAMILY.get(r["family"], 0),
+                                -r["n_findings"], r["root_id"]))
     skipped = []
     if args.max_roots is not None and len(pending) > args.max_roots:
         skipped = [r["root_id"] for r in pending[args.max_roots:]]
@@ -203,10 +219,12 @@ def plan(args) -> int:
         "batches": batches,
         "cached": cached,
         "skipped": skipped,
+        "excluded": excluded,
+        "excluded_kinds": sorted(exclude),
         "context": args.context,
     }, indent=1))
     print(f"{len(roots)} root causes: {len(cached)} cached, {len(pending)} to triage in "
-          f"{len(batches)} batches, {len(skipped)} over the cap")
+          f"{len(batches)} batches, {len(skipped)} over the cap, {len(excluded)} excluded by kind")
     if args.github_output:
         with open(args.github_output, "a") as gh:
             gh.write(f"batches={json.dumps([b['batch'] for b in batches])}\n")
@@ -262,36 +280,46 @@ def valid_verdicts(raw, batch_roots: set[str], rbv: dict[str, list[str]]) -> tup
 
 # ---------------------------------------------------------------- rank
 
-BASE = {"TRUE_POSITIVE": 100, "UNKNOWN": 55, None: 50, "BENIGN": 15, "FP_CONTEXT": 10,
-        "FP_ANTELOPE": 5}
+# How much a verdict moves a root up or down, by the agent's confidence: a confident dismissal
+# sinks, a doubtful one barely moves, so agent mistakes stay visible in the ranking.
+VERDICT_ADJUST = {
+    "TRUE_POSITIVE": {"high": 40, "medium": 35, "low": 25},
+    "UNKNOWN": {"high": 20, "medium": 20, "low": 20},
+    "BENIGN": {"high": -10, "medium": -5, "low": 0},
+    "FP_CONTEXT": {"high": -15, "medium": -8, "low": 0},
+    "FP_ANTELOPE": {"high": -20, "medium": -10, "low": 0},
+}
 FAMILY = {"deadlock": 10, "wakeup": 8, "atomicity": 6, "barrier": 6, "seqcst": 4,
           "handshake": 4, "ordering": 2}
 TIERS = [
     ("act", "Act on these", "Real defects the agents could construct a witness for."),
-    ("review", "Needs a human", "Undecided by the agent, or not triaged."),
+    ("review", "Needs a human", "The agent could not decide, or found a defect with low confidence."),
     ("low", "Probably fine", "Benign, or needs a spec/annotation rather than a code fix."),
     ("noise", "Analyzer noise", "Antelope mis-models the code; feeds analyzer work, not LiteBox's."),
+    ("pending", "Not triaged yet",
+     "No verdict yet: over this run's cap, or its agent failed. Later runs pick these up."),
+    ("excluded", "Excluded from triage",
+     "Kinds this repository does not triage yet (ANTELOPE_TRIAGE_EXCLUDE_KINDS)."),
 ]
+# Roots without a verdict have nothing to rank by; they are listed apart, collapsed.
+UNRANKED = ("pending", "excluded")
 
 
 def urgency(verdict: dict | None, family: str, new: bool, n: int) -> float:
-    v = verdict["verdict"] if verdict else None
-    conf = verdict["confidence"] if verdict else "low"
-    score = BASE[v]
-    if v == "TRUE_POSITIVE":
-        score += {"high": 20, "medium": 10, "low": 0}[conf]
-    elif v in ("BENIGN", "FP_CONTEXT", "FP_ANTELOPE"):
-        # A doubtful dismissal deserves a second look before a confident one.
-        score += {"high": 0, "medium": 5, "low": 12}[conf]
-    score += FAMILY.get(family, 0) + (15 if new else 0) + min(5.0, math.log2(n + 1))
+    """One scale for every root: kind severity, novelty, and size, adjusted by the verdict."""
+    score = 30 + 2 * FAMILY.get(family, 0) + (15 if new else 0) + min(10.0, 2 * math.log2(n + 1))
+    if verdict:
+        score += VERDICT_ADJUST[verdict["verdict"]][verdict["confidence"]]
     return round(score, 1)
 
 
 def tier_of(verdict: dict | None) -> str:
     v = verdict["verdict"] if verdict else None
+    if v is None:
+        return "pending"
     if v == "TRUE_POSITIVE":
         return "act" if verdict["confidence"] != "low" else "review"
-    if v in (None, "UNKNOWN"):
+    if v == "UNKNOWN":
         return "review"
     return "noise" if v == "FP_ANTELOPE" else "low"
 
@@ -313,23 +341,37 @@ def rank(args) -> int:
     pv = plan_["prompt_version"]
     roots = group_roots(findings_of(report))
 
-    fresh, problems = {}, []
+    fresh, problems, agent_errors = {}, [], []
     verdict_dir = pathlib.Path(args.verdicts)
+    ok_batches = 0
     for b in plan_["batches"]:
         path = verdict_dir / b["batch"] / "verdicts.json"
         if not path.exists():
-            problems.append(f"{b['batch']}: no verdicts (agent failed or timed out)")
+            problems.append(f"{b['batch']}: not run (dispatch stopped, or no result by the deadline)")
             continue
         try:
             raw = json.loads(path.read_text())
         except json.JSONDecodeError as e:
             problems.append(f"{b['batch']}: not JSON ({e})")
             continue
+        if isinstance(raw, dict) and raw.get("error"):
+            agent_errors.append(clip(raw["error"], 300))
+            problems.append(f"{b['batch']}: agent failed: {clip(raw['error'], 200)}")
         kept, issues = valid_verdicts(raw, set(b["roots"]), rbv)
         fresh.update(kept)
+        ok_batches += bool(kept)
         problems += [f"{b['batch']}: {i}" for i in issues]
+    if args.not_dispatched:
+        agent_errors.insert(0, clip(args.not_dispatched, 300))
+    status = {
+        "batches": len(plan_["batches"]),
+        "batches_with_verdicts": ok_batches,
+        "failed": bool(plan_["batches"]) and ok_batches == 0,
+        "first_error": agent_errors[0] if agent_errors else None,
+    }
 
     ranked = []
+    excluded = set(plan_.get("excluded", []))
     for rid, fs in roots.items():
         first = fs[0]
         verdict = fresh.get(rid) or plan_["cached"].get(rid)
@@ -339,7 +381,7 @@ def rank(args) -> int:
         ranked.append({
             "root_id": rid,
             "urgency": urgency(verdict, first["family"], new, len(fs)),
-            "tier": tier_of(verdict),
+            "tier": "excluded" if verdict is None and rid in excluded else tier_of(verdict),
             "family": first["family"],
             "kind": first["kind"],
             "detail": first["detail"],
@@ -363,49 +405,73 @@ def rank(args) -> int:
     (out / "ranked.json").write_text(json.dumps(
         {"prompt_version": pv, "problems": problems, "roots": ranked}, indent=1, ensure_ascii=False))
     (out / "cache.json").write_text(json.dumps(cache, indent=1, ensure_ascii=False))
-    (out / "summary.md").write_text(render(ranked, problems, plan_, limit=None))
-    (out / "comment.md").write_text(render(ranked, problems, plan_, limit=args.comment_rows))
+    (out / "status.json").write_text(json.dumps(status, indent=1))
+    (out / "summary.md").write_text(render(ranked, problems, plan_, status, limit=None))
+    (out / "comment.md").write_text(render(ranked, problems, plan_, status, limit=args.comment_rows))
+    if args.github_output:
+        with open(args.github_output, "a") as gh:
+            gh.write(f"failed={'true' if status['failed'] else 'false'}\n")
     counts = {t: sum(r["tier"] == t for r in ranked) for t, *_ in TIERS}
     print(f"ranked {len(ranked)} root causes: {counts}; {len(fresh)} judged this run; "
-          f"{len(problems)} problems")
+          f"{ok_batches}/{len(plan_['batches'])} batches returned verdicts; {len(problems)} problems")
     return 0
 
 
-def render(ranked: list[dict], problems: list[str], plan_: dict, limit: int | None) -> str:
-    by_tier = {t: [r for r in ranked if r["tier"] == t] for t, *_ in TIERS}
+def render(ranked: list[dict], problems: list[str], plan_: dict, status: dict,
+           limit: int | None) -> str:
+    titles = {t: title for t, title, _ in TIERS}
+    judged_rows = [r for r in ranked if r["tier"] not in UNRANKED]
+    counts = {t: sum(r["tier"] == t for r in ranked) for t in titles}
     judged = sum(r["verdict_source"] == "this run" for r in ranked)
     cached = sum(r["verdict_source"] == "cache" for r in ranked)
-    out = [
-        "## Antelope triage, ranked by urgency\n",
-        f"{len(ranked)} root causes ({sum(r['findings'] for r in ranked)} findings): "
-        + ", ".join(f"**{len(by_tier[t])} {title.lower()}**" if t == "act" else
-                    f"{len(by_tier[t])} {title.lower()}" for t, title, _ in TIERS)
+    out = ["## Antelope triage, ranked by urgency\n"]
+    if status["failed"]:
+        out.append(
+            f"> [!CAUTION]\n> **Agent triage failed**: none of the {status['batches']} batches "
+            "returned verdicts, so this ranking only reflects cached verdicts."
+            + (f"\n> First agent error: `{md(status['first_error'], 300)}`" if status["first_error"] else "")
+            + "\n")
+    out.append(
+        f"{len(ranked)} root causes ({sum(r['findings'] for r in ranked)} findings), "
+        f"{len(judged_rows)} triaged: "
+        + ", ".join((f"**{counts[t]} {titles[t].lower()}**" if t == "act" else
+                     f"{counts[t]} {titles[t].lower()}") for t in titles if t not in UNRANKED)
+        + "; " + ", ".join(f"{counts[t]} {titles[t].lower()}" for t in UNRANKED)
         + f". Verdicts: {judged} from agents this run, {cached} cached"
         + (f", {len(plan_['skipped'])} over the per-run cap" if plan_.get("skipped") else "")
-        + ".\n",
-    ]
-    for t, title, blurb in TIERS:
-        rows = by_tier[t]
-        if not rows:
-            continue
+        + ".\n")
+
+    def table(rows):
         shown = rows if limit is None else rows[:limit]
-        collapse = t in ("low", "noise")
-        head = f"{title} ({len(rows)})"
-        out.append(f"<details><summary><b>{head}</b></summary>\n" if collapse else f"### {head}\n")
-        out.append(f"{blurb}\n")
-        out.append("| # | Urgency | Root | Kind | Subject | Where | Verdict | Why |")
-        out.append("| --- | --- | --- | --- | --- | --- | --- | --- |")
+        lines = ["| # | Urgency | Root | Kind | Subject | Where | Verdict | Why |",
+                 "| --- | --- | --- | --- | --- | --- | --- | --- |"]
         for i, r in enumerate(shown, 1):
             v = r["verdict"]
-            verdict = (f"{v['verdict']} ({v['confidence']}, {v['reason']})" if v else "not triaged")
-            why = v["summary"] if v else ""
+            verdict = (f"{titles[r['tier']]}: {v['verdict']} ({v['confidence']}, {v['reason']})"
+                       if v else "not triaged")
             new = " 🆕" if r["new"] else ""
-            out.append(
+            lines.append(
                 f"| {i} | {r['urgency']} | `{r['root_id']}`{new} | {r['kind']} | "
-                f"{md(r['detail'], 60)} | {md(r['where'], 90)} | {md(verdict, 60)} | {md(why, 220)} |")
+                f"{md(r['detail'], 60)} | {md(r['where'], 90)} | {md(verdict, 80)} | "
+                f"{md(v['summary'] if v else '', 220)} |")
         if limit is not None and len(rows) > limit:
-            out.append(f"\n…and {len(rows) - limit} more in the run's job summary.")
-        out.append("\n</details>\n" if collapse else "")
+            lines.append(f"\n…and {len(rows) - limit} more in the run's job summary.")
+        return lines
+
+    if judged_rows:
+        out.append(f"### Triaged root causes ({len(judged_rows)})\n")
+        out.append("Every verdict, ranked on one scale: kind severity, novelty and size, moved up "
+                   "or down by the verdict and the agent's confidence. Dismissals stay in the "
+                   "list, so a wrong one can still be spotted.\n")
+        out += table(judged_rows)
+        out.append("")
+    for t, title, blurb in TIERS:
+        rows = [r for r in ranked if r["tier"] == t] if t in UNRANKED else []
+        if rows:
+            out.append(f"<details><summary><b>{title} ({len(rows)})</b></summary>\n")
+            out.append(f"{blurb}\n")
+            out += table(rows)
+            out.append("\n</details>\n")
     if problems:
         out.append("<details><summary>Triage problems</summary>\n")
         out += [f"- {md(p, 200)}" for p in problems[:30]]
@@ -421,11 +487,14 @@ def main(argv=None) -> int:
     sub = p.add_subparsers(dest="cmd", required=True)
     pl = sub.add_parser("plan")
     pl.add_argument("--report", required=True)
-    pl.add_argument("--cache")
+    pl.add_argument("--cache", action="append", default=[],
+                    help="a previous run's cache.json; repeatable, newest first")
     pl.add_argument("--out", required=True)
     pl.add_argument("--batch-size", type=int, default=5)
     pl.add_argument("--lanes", type=int, default=4)
     pl.add_argument("--max-roots", type=int)
+    pl.add_argument("--exclude-kinds", default="",
+                    help="comma-separated finding kinds not to triage (e.g. compound-atomicity)")
     pl.add_argument("--context", type=json.loads, default={},
                     help="JSON passed through to the ranker (run id, sha, PR number)")
     pl.add_argument("--github-output")
@@ -435,6 +504,9 @@ def main(argv=None) -> int:
     rk.add_argument("--verdicts", required=True, help="directory of <batch>/verdicts.json")
     rk.add_argument("--out", required=True)
     rk.add_argument("--comment-rows", type=int, default=15)
+    rk.add_argument("--github-output")
+    rk.add_argument("--not-dispatched", metavar="REASON",
+                    help="why no agents were dispatched, shown as the triage error")
     args = p.parse_args(argv)
     return plan(args) if args.cmd == "plan" else rank(args)
 
