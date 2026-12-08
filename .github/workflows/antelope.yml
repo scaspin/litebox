@@ -120,6 +120,7 @@ jobs:
       # Non-blocking until the repository variable ANTELOPE_FAIL_ON_NEW is set to true; then
       # the run fails only on findings new since the baseline.
       - name: Run Antelope
+        id: antelope
         working-directory: litebox
         shell: bash
         env:
@@ -152,8 +153,9 @@ jobs:
         run: cat litebox/antelope.md >> "$GITHUB_STEP_SUMMARY"
 
       # The name and JSON file are what the report-summary workflow and later baselines read.
+      # Skipped when Antelope never ran, so an earlier failure is the only one reported.
       - name: Upload Antelope results
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && steps.antelope.outcome != 'skipped' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: antelope-results
@@ -193,6 +195,192 @@ jobs:
           cat litebox/antelope.md >> "$RUNNER_TEMP/comment.md"
           id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
             --jq '.[] | select(.body | startswith("<!-- antelope-report -->")) | .id' | head -n1)"
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" \
+              -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+          else
+            gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          fi
+
+  # One Copilot agent per batch of root causes without a cached verdict (gh-aw, see
+  # antelope-triage.md), then every root cause ranked by urgency. Verdicts are cached by root
+  # and code, so later runs only triage what changed. Forks cannot dispatch workflows.
+  triage:
+    name: Triage Antelope findings
+    needs: analyze
+    if: >-
+      ${{ !cancelled()
+        && needs.analyze.result != 'skipped'
+        && (github.event_name != 'pull_request'
+            || github.event.pull_request.head.repo.full_name == github.repository) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      actions: write # dispatch the triage workflow, read its artifacts
+      pull-requests: write # post the ranked triage on the pull request
+    env:
+      TRIAGE_BATCH_SIZE: 5
+      # At most this many triage agents run at once (concurrency lanes in antelope-triage.md).
+      TRIAGE_LANES: 4
+      TRIAGE_MAX_ROOTS: ${{ vars.ANTELOPE_TRIAGE_MAX_ROOTS || '250' }}
+      TRIAGE_WAIT_MINUTES: 120
+
+    steps:
+      - name: Check out the triage scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: litebox
+          persist-credentials: false
+          sparse-checkout: .github
+
+      - name: Download this run's Antelope report
+        id: report
+        continue-on-error: true
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: antelope-results
+          path: ${{ runner.temp }}/report
+
+      - name: Fetch cached verdicts
+        if: steps.report.outcome == 'success'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id="$(gh run list -R "$GITHUB_REPOSITORY" --workflow antelope.yml \
+            --branch "$BASELINE_BRANCH" --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')"
+          if [ -n "$run_id" ] && gh run download "$run_id" -R "$GITHUB_REPOSITORY" \
+              -n antelope-triage -D "$RUNNER_TEMP/cache"; then
+            echo "TRIAGE_CACHE=$RUNNER_TEMP/cache/cache.json" >> "$GITHUB_ENV"
+            echo "Reusing verdicts from run $run_id on $BASELINE_BRANCH."
+          else
+            echo "::notice::No cached Antelope verdicts from $BASELINE_BRANCH yet."
+          fi
+
+      - name: Plan triage batches
+        id: plan
+        if: steps.report.outcome == 'success'
+        shell: bash
+        env:
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          context="$(jq -nc --arg run "$GITHUB_RUN_ID" --arg sha "$SHA" --arg pr "$PR" \
+            '{run: $run, sha: $sha, pr: $pr}')"
+          args=(
+            plan
+            --report "$RUNNER_TEMP/report/antelope-results.json"
+            --out "$RUNNER_TEMP/plan"
+            --batch-size "$TRIAGE_BATCH_SIZE"
+            --lanes "$TRIAGE_LANES"
+            --max-roots "$TRIAGE_MAX_ROOTS"
+            --context "$context"
+            --github-output "$GITHUB_OUTPUT"
+          )
+          if [ -n "${TRIAGE_CACHE:-}" ]; then
+            args+=(--cache "$TRIAGE_CACHE")
+          fi
+          python3 litebox/.github/antelope/triage.py "${args[@]}"
+
+      - name: Upload the triage plan
+        if: steps.plan.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: antelope-triage-plan
+          path: ${{ runner.temp }}/plan
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Dispatch triage agents
+        if: steps.plan.outcome == 'success' && steps.plan.outputs.count != '0'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BATCHES: ${{ steps.plan.outputs.batches }}
+          LANES: ${{ steps.plan.outputs.lanes }}
+          SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          REF: ${{ github.event.repository.default_branch }}
+        run: |
+          mapfile -t batches < <(jq -r '.[]' <<< "$BATCHES")
+          mapfile -t lanes < <(jq -r '.[]' <<< "$LANES")
+          for i in "${!batches[@]}"; do
+            gh workflow run antelope-triage.lock.yml -R "$GITHUB_REPOSITORY" --ref "$REF" \
+              -f antelope_run="$GITHUB_RUN_ID" -f batch="${batches[$i]}" \
+              -f lane="${lanes[$i]}" -f sha="$SHA"
+            echo "Dispatched ${batches[$i]} (lane ${lanes[$i]})."
+          done
+
+      # Each finished triage run uploads antelope-triage-<run>-<batch>, even when its agent
+      # failed; batches still missing at the deadline are ranked as not triaged.
+      - name: Wait for verdicts
+        if: steps.plan.outcome == 'success' && steps.plan.outputs.count != '0'
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BATCHES: ${{ steps.plan.outputs.batches }}
+        run: |
+          mapfile -t pending < <(jq -r '.[]' <<< "$BATCHES")
+          deadline=$(( $(date +%s) + TRIAGE_WAIT_MINUTES * 60 ))
+          while [ "${#pending[@]}" -gt 0 ] && [ "$(date +%s)" -lt "$deadline" ]; do
+            still=()
+            for b in "${pending[@]}"; do
+              name="antelope-triage-$GITHUB_RUN_ID-$b"
+              id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=$name" \
+                --jq '.artifacts[0].id // empty')"
+              if [ -n "$id" ]; then
+                mkdir -p "$RUNNER_TEMP/verdicts/$b"
+                gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/v.zip"
+                unzip -o -q "$RUNNER_TEMP/v.zip" -d "$RUNNER_TEMP/verdicts/$b"
+                echo "Received $b."
+              else
+                still+=("$b")
+              fi
+            done
+            pending=("${still[@]}")
+            if [ "${#pending[@]}" -gt 0 ]; then
+              sleep 30
+            fi
+          done
+          if [ "${#pending[@]}" -gt 0 ]; then
+            echo "::warning::No verdicts by the deadline for: ${pending[*]}"
+          fi
+
+      - name: Rank by urgency
+        id: rank
+        if: steps.plan.outcome == 'success'
+        shell: bash
+        run: |
+          python3 litebox/.github/antelope/triage.py rank \
+            --report "$RUNNER_TEMP/report/antelope-results.json" \
+            --plan "$RUNNER_TEMP/plan/plan.json" \
+            --verdicts "$RUNNER_TEMP/verdicts" \
+            --out "$RUNNER_TEMP/triage"
+          cat "$RUNNER_TEMP/triage/summary.md" >> "$GITHUB_STEP_SUMMARY"
+
+      # The ranked list, and the verdict cache later runs reuse (from the baseline branch).
+      - name: Upload the ranked triage
+        if: steps.rank.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: antelope-triage
+          path: ${{ runner.temp }}/triage
+          if-no-files-found: error
+          retention-days: 90
+
+      - name: Comment the ranked triage on the pull request
+        if: steps.rank.outcome == 'success' && github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          printf '%s\n\n' '<!-- antelope-triage -->' > "$RUNNER_TEMP/comment.md"
+          cat "$RUNNER_TEMP/triage/comment.md" >> "$RUNNER_TEMP/comment.md"
+          id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq '.[] | select(.body | startswith("<!-- antelope-triage -->")) | .id' | head -n1)"
           if [ -n "$id" ]; then
             gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" \
               -F body=@"$RUNNER_TEMP/comment.md" > /dev/null

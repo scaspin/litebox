@@ -1,0 +1,129 @@
+"""Tests for triage.py: python3 -m unittest discover -s .github/antelope"""
+
+import json
+import pathlib
+import tempfile
+import unittest
+
+import triage
+
+
+def finding(root, kind="self-deadlock", family="deadlock", line_hash="h1", state=None, n=0):
+    return {
+        "root_id": root, "family": family, "kind": kind, "detail": "m",
+        "location": f"k::f{n}", "line_hash": line_hash, "baseline_state": state,
+        "locations": [{"role": "acquire", "function": "k::f", "at": {"file": "src/a.rs", "line": 9, "col": 14}}],
+        "witness": ["k::f takes m holding m"],
+    }
+
+
+def verdict(root, v="TRUE_POSITIVE", reason="reachable", conf="high"):
+    return {"root_id": root, "verdict": v, "reason": reason, "confidence": conf,
+            "duplicate_of": None, "summary": "s", "witness_or_refuter": "w",
+            "evidence": [{"at": "src/a.rs:9", "snippet": "m.lock()"}], "follow_up": "f"}
+
+
+class TriageTest(unittest.TestCase):
+    def setUp(self):
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+
+    def run_plan(self, findings, cache=None, **kw):
+        (self.dir / "report.json").write_text(json.dumps({"findings": findings}))
+        args = ["plan", "--report", str(self.dir / "report.json"), "--out", str(self.dir / "plan"),
+                "--batch-size", str(kw.get("batch_size", 2))]
+        if cache:
+            (self.dir / "cache.json").write_text(json.dumps(cache))
+            args += ["--cache", str(self.dir / "cache.json")]
+        if "max_roots" in kw:
+            args += ["--max-roots", str(kw["max_roots"])]
+        triage.main(args)
+        return json.loads((self.dir / "plan" / "plan.json").read_text())
+
+    def run_rank(self, findings, verdicts_by_batch):
+        for batch, vs in verdicts_by_batch.items():
+            d = self.dir / "verdicts" / batch
+            d.mkdir(parents=True, exist_ok=True)
+            (d / "verdicts.json").write_text(json.dumps(vs))
+        triage.main(["rank", "--report", str(self.dir / "report.json"),
+                     "--plan", str(self.dir / "plan" / "plan.json"),
+                     "--verdicts", str(self.dir / "verdicts"), "--out", str(self.dir / "out")])
+        return json.loads((self.dir / "out" / "ranked.json").read_text())
+
+    def test_plan_batches_new_roots_first(self):
+        fs = [finding("ANT-R-A"), finding("ANT-R-B", state="new"), finding("ANT-R-C")]
+        p = self.run_plan(fs)
+        self.assertEqual([b["batch"] for b in p["batches"]], ["b001", "b002"])
+        self.assertEqual(p["batches"][0]["roots"][0], "ANT-R-B", "new roots are judged first")
+        self.assertEqual([b["lane"] for b in p["batches"]], [0, 1])
+        batch = json.loads((self.dir / "plan" / "batches" / "b001.json").read_text())
+        self.assertTrue(batch["roots"][0]["new_in_this_change"])
+        self.assertIn("src/a.rs:9 acquire in k::f", batch["roots"][0]["occurrences"][0]["operations"][0])
+
+    def test_cached_verdicts_skip_triage_until_the_code_changes(self):
+        fs = [finding("ANT-R-A"), finding("ANT-R-B")]
+        self.run_plan(fs)
+        self.run_rank(fs, {"b001": [verdict("ANT-R-A"), verdict("ANT-R-B", "BENIGN", "idempotent")]})
+        cache = json.loads((self.dir / "out" / "cache.json").read_text())
+        self.assertEqual(len(cache["verdicts"]), 2)
+        again = self.run_plan(fs, cache=cache)
+        self.assertEqual(again["batches"], [], "unchanged roots reuse their verdicts")
+        changed = [finding("ANT-R-A", line_hash="h2"), finding("ANT-R-B")]
+        again = self.run_plan(changed, cache=cache)
+        self.assertEqual([r for b in again["batches"] for r in b["roots"]], ["ANT-R-A"])
+
+    def test_rank_orders_by_urgency_and_validates(self):
+        fs = [finding("ANT-R-A"), finding("ANT-R-B", state="new"), finding("ANT-R-C"), finding("ANT-R-D")]
+        self.run_plan(fs, batch_size=4)
+        bad = verdict("ANT-R-D", "TRUE_POSITIVE", "not-a-reason")
+        stray = verdict("ANT-R-ZZZ")
+        ranked = self.run_rank(fs, {"b001": [
+            verdict("ANT-R-A", "FP_ANTELOPE", "alias-conflation"),
+            verdict("ANT-R-B", "TRUE_POSITIVE", "reachable", "medium"),
+            verdict("ANT-R-C", "UNKNOWN", "needs-runtime", "low"),
+            bad, stray]})
+        order = [r["root_id"] for r in ranked["roots"]]
+        self.assertEqual(order, ["ANT-R-B", "ANT-R-C", "ANT-R-D", "ANT-R-A"])
+        tiers = {r["root_id"]: r["tier"] for r in ranked["roots"]}
+        self.assertEqual(tiers, {"ANT-R-B": "act", "ANT-R-C": "review", "ANT-R-D": "review", "ANT-R-A": "noise"})
+        self.assertTrue(any("invalid verdict" in p for p in ranked["problems"]))
+        self.assertTrue(any("not in the batch" in p for p in ranked["problems"]))
+
+    def test_missing_batch_is_reported_and_roots_stay_untriaged(self):
+        fs = [finding("ANT-R-A")]
+        self.run_plan(fs)
+        ranked = self.run_rank(fs, {})
+        self.assertIsNone(ranked["roots"][0]["verdict"])
+        self.assertTrue(any("no verdicts" in p for p in ranked["problems"]))
+
+    def test_markdown_neutralizes_untrusted_text(self):
+        fs = [finding("ANT-R-A")]
+        self.run_plan(fs)
+        evil = verdict("ANT-R-A")
+        evil["summary"] = "ping @someone <img src=x> | break\nline"
+        self.run_rank(fs, {"b001": [evil]})
+        md = (self.dir / "out" / "comment.md").read_text()
+        self.assertNotIn("@someone", md)
+        self.assertNotIn("<img", md)
+        self.assertIn("\\| break line", md)
+
+    def test_short_function_names(self):
+        cases = {
+            "litebox_shim_linux::syscalls::mm::<impl Task<Platform>>::do_mmap_file": "Task::do_mmap_file",
+            "litebox::net::Network::<Platform>::accept": "Network::accept",
+            "litebox::<fs::overlay::Overlay<Platform> as fs::backend::Backend>::chmod": "Overlay::chmod",
+            "litebox_shim_linux::Task::<Platform>::do_syscall": "Task::do_syscall",
+            "k::f": "k::f",
+            "main": "main",
+        }
+        for full, short in cases.items():
+            self.assertEqual(triage.short_fn(full), short, full)
+
+    def test_cap_limits_agents_per_run(self):
+        fs = [finding(f"ANT-R-{i}") for i in range(5)]
+        p = self.run_plan(fs, max_roots=3)
+        self.assertEqual(sum(len(b["roots"]) for b in p["batches"]), 3)
+        self.assertEqual(len(p["skipped"]), 2)
+
+
+if __name__ == "__main__":
+    unittest.main()
