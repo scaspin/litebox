@@ -4,7 +4,11 @@ on:
   workflow_dispatch:
   push:
     branches:
+      - main
       - setup-workflows
+  pull_request:
+    branches:
+      - main
 
 permissions:
   contents: read
@@ -13,27 +17,44 @@ concurrency:
   group: antelope-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  # Runs on this branch publish the report that every other run compares against.
+  BASELINE_BRANCH: main
+
 jobs:
   analyze:
     name: Antelope LiteBox
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    permissions:
+      contents: read
+      actions: read # download the baseline report from an earlier run
+      security-events: write # upload SARIF to code scanning
+      pull-requests: write # post the summary on the pull request
 
     steps:
       - name: Check out LiteBox
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: litebox
+          persist-credentials: false
+
+      # The Antelope commit is pinned in the repository, so bumping it is a reviewed change.
+      - name: Read pinned Antelope revision
+        id: pin
+        shell: bash
+        run: echo "rev=$(tr -d '[:space:]' < litebox/.config/.antelope/antelope-rev)" >> "$GITHUB_OUTPUT"
 
       - name: Check out Antelope
-        uses: actions/checkout@v6
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: scaspin/antelope
-          ref: main
+          ref: ${{ steps.pin.outputs.rev }}
           path: antelope
           token: ${{ secrets.ANTELOPE_TOKEN }}
           persist-credentials: false
 
+      # Needed even when the build is cached: the driver loads rustc's libraries at run time.
       - name: Install Antelope Rust toolchain
         shell: bash
         run: |
@@ -47,7 +68,15 @@ jobs:
             --no-self-update \
             --component rustc-dev,rust-src,llvm-tools-preview
 
+      - name: Restore Antelope build
+        id: antelope-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/antelope-install
+          key: antelope-${{ runner.os }}-${{ steps.pin.outputs.rev }}-${{ env.ANTELOPE_TOOLCHAIN }}
+
       - name: Build and install Antelope
+        if: steps.antelope-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           cargo +"$ANTELOPE_TOOLCHAIN" install \
@@ -55,29 +84,118 @@ jobs:
             --path "$GITHUB_WORKSPACE/antelope/antelope" \
             --root "$RUNNER_TEMP/antelope-install"
 
-          echo "$RUNNER_TEMP/antelope-install/bin" >> "$GITHUB_PATH"
+      - name: Add Antelope to PATH
+        shell: bash
+        run: echo "$RUNNER_TEMP/antelope-install/bin" >> "$GITHUB_PATH"
 
+      # Only downloads are cached. The target directory is not: crates Cargo considers fresh
+      # are not re-analyzed, so a warm target directory would silently drop their findings.
+      - name: Restore Cargo downloads
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-downloads-${{ runner.os }}-${{ hashFiles('litebox/Cargo.lock') }}
+          restore-keys: cargo-downloads-${{ runner.os }}-
+
+      - name: Fetch baseline report
+        if: github.ref_name != env.BASELINE_BRANCH
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id="$(gh run list -R "$GITHUB_REPOSITORY" --workflow antelope.yml \
+            --branch "$BASELINE_BRANCH" --status success --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')"
+          if [ -n "$run_id" ] && gh run download "$run_id" -R "$GITHUB_REPOSITORY" \
+              -n antelope-results -D "$RUNNER_TEMP/baseline"; then
+            echo "ANTELOPE_BASELINE=$RUNNER_TEMP/baseline/antelope-results.json" >> "$GITHUB_ENV"
+            echo "Comparing against run $run_id on $BASELINE_BRANCH."
+          else
+            echo "::notice::No Antelope report from $BASELINE_BRANCH yet; every finding counts as new."
+          fi
+
+      # Non-blocking until the repository variable ANTELOPE_FAIL_ON_NEW is set to true; then
+      # the run fails only on findings new since the baseline.
       - name: Run Antelope
         working-directory: litebox
         shell: bash
+        env:
+          FAIL_ON_NEW: ${{ vars.ANTELOPE_FAIL_ON_NEW }}
         run: |
-          antelope \
-            --cross-crate \
-            --lock-spec .config/.antelope/litebox.spec \
-            --log \
-            --format json \
-            --output antelope-results.json \
-            --error-on never \
-            --stats \
-            --quiet \
-            -- \
-            --locked
+          args=(
+            --cross-crate
+            --lock-spec .config/.antelope/litebox.spec
+            --log
+            --format json-v1
+            --output antelope-results.json
+            --sarif antelope.sarif
+            --markdown antelope.md
+            --stats
+            --quiet
+          )
+          if [ -n "${ANTELOPE_BASELINE:-}" ]; then
+            args+=(--baseline "$ANTELOPE_BASELINE")
+          fi
+          if [ "${FAIL_ON_NEW:-}" = "true" ]; then
+            args+=(--error-on new)
+          else
+            args+=(--error-on never)
+          fi
+          antelope "${args[@]}" -- --locked
 
+      - name: Write job summary
+        if: ${{ !cancelled() && hashFiles('litebox/antelope.md') != '' }}
+        shell: bash
+        run: cat litebox/antelope.md >> "$GITHUB_STEP_SUMMARY"
+
+      # The name and JSON file are what the report-summary workflow and later baselines read.
       - name: Upload Antelope results
-        if: always()
-        uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: antelope-results
-          path: litebox/antelope-results.json
+          path: |
+            litebox/antelope-results.json
+            litebox/antelope.sarif
+            litebox/antelope.md
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 90
+
+      # Fails harmlessly where code scanning is not enabled for the repository.
+      - name: Upload SARIF to code scanning
+        if: ${{ !cancelled() && hashFiles('litebox/antelope.sarif') != '' }}
+        continue-on-error: true
+        uses: github/codeql-action/upload-sarif@9b3254085494b55a0f7c4c2b3d2d52cc712ce370 # v4.39.1
+        with:
+          sarif_file: litebox/antelope.sarif
+          category: antelope
+          checkout_path: ${{ github.workspace }}/litebox
+
+      # One comment per pull request, updated in place. Pull requests from forks get a
+      # read-only token, so they only get the job summary.
+      - name: Comment on the pull request
+        if: >-
+          ${{ !cancelled()
+            && github.event_name == 'pull_request'
+            && github.event.pull_request.head.repo.full_name == github.repository
+            && hashFiles('litebox/antelope.md') != '' }}
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+        run: |
+          marker='<!-- antelope-report -->'
+          printf '%s\n\n' "$marker" > "$RUNNER_TEMP/comment.md"
+          cat litebox/antelope.md >> "$RUNNER_TEMP/comment.md"
+          id="$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments" \
+            --jq '.[] | select(.body | startswith("<!-- antelope-report -->")) | .id' | head -n1)"
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/issues/comments/$id" \
+              -F body=@"$RUNNER_TEMP/comment.md" > /dev/null
+          else
+            gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
+          fi
