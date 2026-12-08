@@ -190,6 +190,52 @@ class TriageTest(unittest.TestCase):
         self.assertNotIn("<details>", table.split("ANT-R-C")[0], "dismissals are not collapsed")
         self.assertIn("Analyzer noise: FP_ANTELOPE (high, alias-conflation)", md)
 
+    def run_review(self, verdicts, diff, existing=None, source=None):
+        ranked = {"roots": [{"root_id": v["root_id"], "kind": "self-deadlock", "detail": "m",
+                             "verdict": v} for v in verdicts]}
+        (self.dir / "ranked.json").write_text(json.dumps(ranked))
+        (self.dir / "report.json").write_text(json.dumps({"findings": [finding("ANT-R-A")]}))
+        (self.dir / "pr.diff").write_text(diff)
+        args = ["review", "--ranked", str(self.dir / "ranked.json"),
+                "--report", str(self.dir / "report.json"), "--diff", str(self.dir / "pr.diff"),
+                "--sha", "abc", "--repo", "o/r", "--out", str(self.dir / "review.json")]
+        if existing is not None:
+            (self.dir / "existing.json").write_text(json.dumps(existing))
+            args += ["--existing", str(self.dir / "existing.json")]
+        if source:
+            args += ["--source", str(source)]
+        triage.main(args)
+        return json.loads((self.dir / "review.json").read_text())
+
+    def test_true_positives_are_placed_on_the_changed_code(self):
+        diff = ("+++ b/src/a.rs\n@@ -1,0 +5,2 @@\n+let g = m.lock();\n+io();\n"
+                "+++ b/src/b.rs\n@@ -1,0 +40,1 @@\n+x();\n"
+                "+++ b/src/big.rs\n")
+        src = self.dir / "src"
+        (src / "src").mkdir(parents=True)
+        (src / "src" / "a.rs").write_text("\n" * 4 + "let g = m.lock();\nio();\n")
+        tp = lambda root, at, snip="": {**verdict(root), "evidence": [{"at": at, "snippet": snip}]}
+        r = self.run_review([
+            tp("ANT-R-A", "src/a.rs:3", "let g = m.lock();"),  # cited 2 lines off
+            tp("ANT-R-B", "src/b.rs:45"),                       # just outside the diff
+            tp("ANT-R-C", "src/big.rs:7"),                      # file without a patch
+            tp("ANT-R-D", "src/other.rs:1"),                    # not in the pull request
+            verdict("ANT-R-E", "FP_ANTELOPE", "alias-conflation"),
+            tp("ANT-R-F", "src/a.rs:5", "let g = m.lock();"),   # already commented
+        ], diff, existing=["<!-- antelope:ANT-R-F -->\nold"], source=src)
+        got = {c["root_id"]: (c["path"], c.get("line") or c.get("subject_type")) for c in r["comments"]}
+        self.assertEqual(got, {"ANT-R-A": ("src/a.rs", 5), "ANT-R-B": ("src/b.rs", 40),
+                               "ANT-R-C": ("src/big.rs", "file")})
+        self.assertEqual(r["unplaced"], ["ANT-R-D"])
+        by = {c["root_id"]: c["body"] for c in r["comments"]}
+        self.assertIn("<!-- antelope:ANT-R-A -->", by["ANT-R-A"])
+        self.assertIn("(https://github.com/o/r/blob/abc/src/a.rs#L5)", by["ANT-R-A"])
+        self.assertIn("defect is at line 45", by["ANT-R-B"])
+
+    def test_diff_content_is_never_a_header(self):
+        d = triage.parse_diff("+++ b/a.rs\n@@ -1,1 +1,2 @@\n one\n+++ x\n+++ b/c.rs\n")
+        self.assertEqual(d, {"a.rs": {1: "one", 2: "++ x"}, "c.rs": {}})
+
     def test_cap_limits_agents_per_run(self):
         fs = [finding(f"ANT-R-{i}") for i in range(5)]
         p = self.run_plan(fs, max_roots=3)

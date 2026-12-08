@@ -17,6 +17,7 @@ import hashlib
 import json
 import math
 import pathlib
+import re
 import sys
 import tomllib
 
@@ -479,6 +480,156 @@ def render(ranked: list[dict], problems: list[str], plan_: dict, status: dict,
     return "\n".join(out) + "\n"
 
 
+# ---------------------------------------------------------------- review
+
+MARKER = "<!-- antelope:{} -->"
+NEAR = 8  # how far a cited line may be from the code it quotes
+
+
+def parse_diff(text: str) -> dict[str, dict[int, str]]:
+    """The new-side lines a pull request review can comment on, by file: added and context.
+
+    Hunk line counts decide where a hunk ends, so content such as "+++" is never a header."""
+    files: dict[str, dict[int, str]] = {}
+    cur, line, old_left, new_left = None, 0, 0, 0
+    for raw in text.splitlines():
+        if old_left > 0 or new_left > 0:
+            tag = raw[:1]
+            if tag == "\\":
+                continue
+            if cur is not None and tag in (" ", "+"):
+                cur[line] = raw[1:]
+            if tag in (" ", "+", ""):
+                line, new_left = line + 1, new_left - 1
+            if tag in (" ", "-", ""):
+                old_left -= 1
+            continue
+        if raw.startswith("+++ "):
+            path = raw[4:].split("\t")[0]
+            cur = files.setdefault(path[2:], {}) if path.startswith("b/") else None
+        elif m := re.match(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@", raw):
+            old_left = int(m.group(1)) if m.group(1) is not None else 1
+            line = int(m.group(2))
+            new_left = int(m.group(3)) if m.group(3) is not None else 1
+    return files
+
+
+def squash(s: str) -> str:
+    return re.sub(r"\s+", "", s or "")
+
+
+def locate(at: str, snippet: str, source: pathlib.Path | None) -> tuple[str, int] | None:
+    """A cited `path:line`, moved to the nearby line that holds its quoted code when the
+    source is at hand (agents' line numbers drift by a few lines)."""
+    m = re.match(r"\s*([^:\s]+):(\d+)", at or "")
+    if not m:
+        return None
+    path, line = m.group(1).removeprefix("./"), int(m.group(2))
+    want = squash((snippet or "").strip().splitlines()[0] if (snippet or "").strip() else "")[:80]
+    f = source / path if source else None
+    if want and f and f.is_file():
+        text = f.read_text(errors="replace").splitlines()
+        for ln in sorted(range(max(1, line - NEAR), min(len(text), line + NEAR) + 1),
+                         key=lambda ln: abs(ln - line)):
+            if want in squash(text[ln - 1]):
+                return path, ln
+    return path, line
+
+
+def place(sites: list[tuple[str, int]], diff: dict[str, dict[int, str]]):
+    """Where a review can carry a comment about these sites, best first: on a site's own line,
+    on the closest diff line near the first site, or on the file. None outside the PR."""
+    for path, ln in sites:
+        if ln in diff.get(path, {}):
+            return {"path": path, "line": ln}
+    path, ln = sites[0]
+    near = [d for d in diff.get(path, {}) if abs(d - ln) <= NEAR]
+    if near:
+        return {"path": path, "line": min(near, key=lambda d: abs(d - ln)), "moved_from": ln}
+    for path, _ in sites:
+        if path in diff:
+            return {"path": path, "subject_type": "file"}
+    return None
+
+
+def code(s, n: int) -> str:
+    """Untrusted text for an inline code span, where Markdown and HTML are not interpreted."""
+    return clip(s, n).replace("`", "'").replace("\n", " ").replace("\r", " ")
+
+
+def comment_body(r: dict, run_url: str, blob: str = "") -> str:
+    v = r["verdict"]
+    lines = [
+        MARKER.format(r["root_id"]),
+        f"**Antelope: likely concurrency defect** (`{r['root_id']}`, {md(r['kind'], 60)} on "
+        f"`{md(r['detail'], 80)}`; agent verdict TRUE_POSITIVE, {md(v['reason'], 40)}, "
+        f"{md(v['confidence'], 10)} confidence)",
+        "",
+        md(v.get("summary"), 600),
+        "",
+        f"**Witness:** {md(v.get('witness_or_refuter'), 900)}",
+    ]
+    ev = [e for e in v.get("evidence", []) if isinstance(e, dict)][:5]
+    if ev:
+        def at(e):
+            m = re.fullmatch(r"([\w./-]+):(\d+)", e.get("at") or "")
+            label = f"`{code(e.get('at'), 100)}`"
+            return f"[{label}]({blob}/{m.group(1)}#L{m.group(2)})" if blob and m else label
+        lines += ["", "**Evidence:**"] + [
+            f"- {at(e)}: `{code(e.get('snippet'), 140)}`" for e in ev]
+    if v.get("follow_up"):
+        lines += ["", f"**Fix area:** {md(v['follow_up'], 400)}"]
+    lines += ["", "_Triaged by an AI agent from Antelope's report; verify before acting."
+              + (f" [Ranked triage]({run_url})._" if run_url else "_")]
+    return "\n".join(lines)
+
+
+def review(args) -> int:
+    ranked = load_json(args.ranked)["roots"]
+    roots = group_roots(findings_of(load_json(args.report)))
+    diff = parse_diff(pathlib.Path(args.diff).read_text(errors="replace"))
+    source = pathlib.Path(args.source) if args.source else None
+    done = set()
+    if args.existing:
+        for body in load_json(args.existing):
+            done |= set(re.findall(r"<!-- antelope:(ANT-R-[0-9A-Z]+) -->", body or ""))
+    comments, unplaced = [], []
+    for r in ranked:
+        v = r["verdict"]
+        if not v or v["verdict"] != "TRUE_POSITIVE" or r["root_id"] in done:
+            continue
+        evidence, sites = [], []
+        for e in v.get("evidence", []):
+            if isinstance(e, dict) and (site := locate(e.get("at", ""), e.get("snippet", ""), source)):
+                sites.append(site)
+                evidence.append({**e, "at": f"{site[0]}:{site[1]}"})
+        v = {**v, "evidence": evidence}
+        if not sites:  # the agent cited nothing: fall back to Antelope's own sites
+            sites = [(loc["at"]["file"], loc["at"]["line"])
+                     for f in roots.get(r["root_id"], []) for loc in f.get("locations", [])
+                     if loc.get("at") and loc["at"].get("file")]
+        spot = place(sites, diff) if sites else None
+        if spot:
+            moved = spot.pop("moved_from", None)
+            note = (f"_The defect is at line {moved} of this file, just outside the diff._\n\n"
+                    if moved else "")
+            blob = f"https://github.com/{args.repo}/blob/{args.sha}" if args.repo else ""
+            body = comment_body({**r, "verdict": v}, args.run_url, blob)
+            body = body.replace("\n", "\n" + note, 1) if note else body
+            comments.append({**spot, **({"side": "RIGHT"} if "line" in spot else {}),
+                             "body": body, "root_id": r["root_id"]})
+        else:
+            unplaced.append(r["root_id"])
+    pathlib.Path(args.out).write_text(json.dumps(
+        {"commit_id": args.sha, "comments": comments, "unplaced": unplaced}, indent=1,
+        ensure_ascii=False))
+    print(f"{len(comments)} review comments "
+          f"({sum('line' in c for c in comments)} on lines, "
+          f"{sum('subject_type' in c for c in comments)} on files); "
+          f"{len(unplaced)} true positives outside this pull request; {len(done)} already commented")
+    return 0
+
+
 # ---------------------------------------------------------------- main
 
 
@@ -505,10 +656,20 @@ def main(argv=None) -> int:
     rk.add_argument("--out", required=True)
     rk.add_argument("--comment-rows", type=int, default=15)
     rk.add_argument("--github-output")
+    rv = sub.add_parser("review", help="pull request review comments for true positives")
+    rv.add_argument("--ranked", required=True, help="ranked.json from rank")
+    rv.add_argument("--report", required=True)
+    rv.add_argument("--diff", required=True, help="the pull request's unified diff")
+    rv.add_argument("--sha", required=True, help="the pull request's head commit")
+    rv.add_argument("--existing", help="JSON array of existing review comment bodies")
+    rv.add_argument("--source", help="checkout of the head commit, to correct cited lines")
+    rv.add_argument("--run-url", default="")
+    rv.add_argument("--repo", help="owner/name, to link evidence to the commit")
+    rv.add_argument("--out", required=True)
     rk.add_argument("--not-dispatched", metavar="REASON",
                     help="why no agents were dispatched, shown as the triage error")
     args = p.parse_args(argv)
-    return plan(args) if args.cmd == "plan" else rank(args)
+    return {"plan": plan, "rank": rank, "review": review}[args.cmd](args)
 
 
 if __name__ == "__main__":

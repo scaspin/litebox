@@ -26,6 +26,9 @@ jobs:
     name: Antelope LiteBox
     runs-on: ubuntu-latest
     timeout-minutes: 60
+    outputs:
+      # Whether an earlier report existed; without one triage gets its first-run allowance.
+      baseline: ${{ steps.baseline.outputs.found }}
     permissions:
       contents: read
       actions: read # download the baseline report from an earlier run
@@ -88,8 +91,6 @@ jobs:
         shell: bash
         run: echo "$RUNNER_TEMP/antelope-install/bin" >> "$GITHUB_PATH"
 
-      # Only downloads are cached. The target directory is not: crates Cargo considers fresh
-      # are not re-analyzed, so a warm target directory would silently drop their findings.
       - name: Restore Cargo downloads
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -100,22 +101,46 @@ jobs:
           key: cargo-downloads-${{ runner.os }}-${{ hashFiles('litebox/Cargo.lock') }}
           restore-keys: cargo-downloads-${{ runner.os }}-
 
+      # Antelope's build and analysis state (`--incremental`): only crates whose code changed,
+      # and the crates that depend on them, are analyzed again; unchanged code is not analyzed
+      # at all. Antelope resets the state itself when the analyzer, its options, the toolchain
+      # or the manifests change, so restoring an older entry is always safe. Saved from the
+      # baseline branch only (the entries are large); pull requests start from its latest.
+      - name: Restore Antelope analysis state
+        id: state
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            litebox/target/antelope
+            litebox/target/antelope-state
+          key: antelope-state-${{ runner.os }}-${{ steps.pin.outputs.rev }}-${{ hashFiles('litebox/**/*.rs', 'litebox/**/Cargo.toml', 'litebox/Cargo.lock', 'litebox/.config/.antelope/**', '!litebox/target/**') }}
+          restore-keys: |
+            antelope-state-${{ runner.os }}-${{ steps.pin.outputs.rev }}-
+            antelope-state-${{ runner.os }}-
+
+      # The latest report from the baseline branch, else from this branch's line of runs; with
+      # neither this is a first run, and triage gets its larger first-run allowance.
       - name: Fetch baseline report
-        if: github.ref_name != env.BASELINE_BRANCH
+        id: baseline
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          BRANCH: ${{ github.head_ref || github.ref_name }}
         run: |
-          run_id="$(gh run list -R "$GITHUB_REPOSITORY" --workflow antelope.yml \
-            --branch "$BASELINE_BRANCH" --status success --limit 1 \
-            --json databaseId --jq '.[0].databaseId // empty')"
-          if [ -n "$run_id" ] && gh run download "$run_id" -R "$GITHUB_REPOSITORY" \
-              -n antelope-results -D "$RUNNER_TEMP/baseline"; then
-            echo "ANTELOPE_BASELINE=$RUNNER_TEMP/baseline/antelope-results.json" >> "$GITHUB_ENV"
-            echo "Comparing against run $run_id on $BASELINE_BRANCH."
-          else
-            echo "::notice::No Antelope report from $BASELINE_BRANCH yet; every finding counts as new."
-          fi
+          for branch in "$BASELINE_BRANCH" "$BRANCH"; do
+            run_id="$(gh run list -R "$GITHUB_REPOSITORY" --workflow antelope.yml \
+              --branch "$branch" --status success --limit 1 \
+              --json databaseId --jq '.[0].databaseId // empty')"
+            if [ -n "$run_id" ] && gh run download "$run_id" -R "$GITHUB_REPOSITORY" \
+                -n antelope-results -D "$RUNNER_TEMP/baseline"; then
+              echo "ANTELOPE_BASELINE=$RUNNER_TEMP/baseline/antelope-results.json" >> "$GITHUB_ENV"
+              echo "found=true" >> "$GITHUB_OUTPUT"
+              echo "Comparing against run $run_id on $branch."
+              exit 0
+            fi
+          done
+          echo "found=false" >> "$GITHUB_OUTPUT"
+          echo "::notice::No earlier Antelope report on $BASELINE_BRANCH or $BRANCH: a first run, every finding counts as new."
 
       # Non-blocking until the repository variable ANTELOPE_FAIL_ON_NEW is set to true; then
       # the run fails only on findings new since the baseline.
@@ -146,12 +171,30 @@ jobs:
           else
             args+=(--error-on never)
           fi
+          # Older pinned Antelope revisions have no incremental mode and analyze everything.
+          if grep -q -- '--incremental' <<< "$(antelope --help)"; then
+            args+=(--incremental target/antelope-state)
+          fi
           antelope "${args[@]}" -- --locked
 
       - name: Write job summary
         if: ${{ !cancelled() && hashFiles('litebox/antelope.md') != '' }}
         shell: bash
         run: cat litebox/antelope.md >> "$GITHUB_STEP_SUMMARY"
+
+      # Saved by pushes (and manual runs), so each branch's line of runs reuses its own state;
+      # pull requests reuse their base branch's instead of saving a large entry per push.
+      - name: Save Antelope analysis state
+        if: >-
+          ${{ steps.antelope.outcome == 'success'
+            && github.event_name != 'pull_request'
+            && steps.state.outputs.cache-hit != 'true' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            litebox/target/antelope
+            litebox/target/antelope-state
+          key: ${{ steps.state.outputs.cache-primary-key }}
 
       # The name and JSON file are what the report-summary workflow and later baselines read.
       # Skipped when Antelope never ran, so an earlier failure is the only one reported.
@@ -206,8 +249,8 @@ jobs:
   # One Copilot agent per batch of root causes without a cached verdict (gh-aw, see
   # antelope-triage.md), then every root cause ranked by urgency. Verdicts are cached by root
   # and code and shared across runs and branches, so each root is judged once per change.
-  # Runs on pull requests, the baseline branch (keep 'main' in sync with BASELINE_BRANCH), and
-  # manual runs; forks cannot dispatch workflows.
+  # Runs on pushes to the branches this workflow watches, pull requests, and manual runs; forks
+  # cannot dispatch workflows. Check the agent setup with antelope-triage-check.yml.
   triage:
     name: Triage Antelope findings
     needs: analyze
@@ -215,7 +258,7 @@ jobs:
       ${{ !cancelled()
         && needs.analyze.result != 'skipped'
         && (github.event_name == 'workflow_dispatch'
-            || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+            || github.event_name == 'push'
             || (github.event_name == 'pull_request'
                 && github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-latest
@@ -233,8 +276,12 @@ jobs:
       # At most this many triage agents run at once (concurrency lanes in antelope-triage.md).
       TRIAGE_LANES: 6
       # Roots judged per run; the rest wait for later runs (new and severe ones go first).
-      # Batch size times lanes, so a run is one wave of agents.
-      TRIAGE_MAX_ROOTS: ${{ vars.ANTELOPE_TRIAGE_MAX_ROOTS || '72' }}
+      # Batch size times lanes, so a run is one wave of agents. A first run (no earlier report
+      # to compare with) gets the larger first-run allowance, so later runs start from verdicts.
+      TRIAGE_MAX_ROOTS: >-
+        ${{ needs.analyze.outputs.baseline == 'true'
+          && (vars.ANTELOPE_TRIAGE_MAX_ROOTS || '72')
+          || (vars.ANTELOPE_TRIAGE_FIRST_MAX_ROOTS || '216') }}
       # Kinds not triaged, comma-separated; "none" triages every kind.
       TRIAGE_EXCLUDE_KINDS: ${{ vars.ANTELOPE_TRIAGE_EXCLUDE_KINDS || 'compound-atomicity' }}
       TRIAGE_WAIT_MINUTES: 60
@@ -322,7 +369,8 @@ jobs:
           BATCHES: ${{ steps.plan.outputs.batches }}
           LANES: ${{ steps.plan.outputs.lanes }}
           SHA: ${{ github.event.pull_request.head.sha || github.sha }}
-          REF: ${{ github.event.repository.default_branch }}
+          # The analyzed branch's own triage workflow, so changes to it take effect there.
+          REF: ${{ github.head_ref || github.ref_name }}
         run: |
           read -r -a batches <<< "$(jq -r 'join(" ")' <<< "$BATCHES")"
           read -r -a lanes <<< "$(jq -r 'map(tostring) | join(" ")' <<< "$LANES")"
@@ -422,6 +470,48 @@ jobs:
           else
             gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
           fi
+
+      # True positives in files this pull request changes get a review comment on the code: on
+      # the cited line when the diff has it, else on the nearest changed line, else on the file.
+      - name: Check out the pull request head
+        if: steps.rank.outcome == 'success' && github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: head
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Comment true positives on the changed code
+        if: steps.rank.outcome == 'success' && github.event_name == 'pull_request'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR: ${{ github.event.pull_request.number }}
+          SHA: ${{ github.event.pull_request.head.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          # The files API lists every changed file, with a patch unless the file's diff is too large.
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/files?per_page=100" \
+            --jq '.[] | select(.status != "removed") | "+++ b/\(.filename)\n\(.patch // "")"' \
+            > "$RUNNER_TEMP/pr.diff"
+          gh api --paginate "repos/$GITHUB_REPOSITORY/pulls/$PR/comments?per_page=100" \
+            --jq '[.[].body]' | jq -s 'add // []' > "$RUNNER_TEMP/existing.json"
+          python3 litebox/.github/antelope/triage.py review \
+            --ranked "$RUNNER_TEMP/triage/ranked.json" \
+            --report "$RUNNER_TEMP/report/antelope-results.json" \
+            --diff "$RUNNER_TEMP/pr.diff" \
+            --sha "$SHA" \
+            --repo "$GITHUB_REPOSITORY" \
+            --source head \
+            --existing "$RUNNER_TEMP/existing.json" \
+            --run-url "$RUN_URL" \
+            --out "$RUNNER_TEMP/review.json"
+          jq -c '.comments[] | del(.root_id)' "$RUNNER_TEMP/review.json" | while read -r c; do
+            jq --arg sha "$SHA" '. + {commit_id: $sha}' <<< "$c" \
+              | gh api -X POST "repos/$GITHUB_REPOSITORY/pulls/$PR/comments" --input - > /dev/null \
+              || echo "::warning::Could not post a review comment on $(jq -r .path <<< "$c")"
+          done
 
       # After the page and comment are published, so the failure is visible on both.
       - name: Fail when no agent returned verdicts

@@ -19,12 +19,23 @@ on:
         description: "Commit the findings were reported on"
         required: true
         type: string
+      limit:
+        description: "Judge only the first N roots of the batch (0: all). 1 checks the setup cheaply."
+        required: false
+        default: "0"
+        type: string
+      model:
+        description: "Copilot model for this run; empty uses the repository variable GH_AW_MODEL_AGENT_COPILOT"
+        required: false
+        default: ""
+        type: string
 # Each batch is its own run; within a lane, batches queue instead of cancelling each other.
 concurrency:
   group: "antelope-triage-${{ github.event.inputs.antelope_run }}-${{ github.event.inputs.batch }}"
-# The repository owner's Copilot plan only allows automatic model selection; on a plan that
-# lets you choose, name a model here (e.g. gpt-6.2-sol) to fix cost and behavior.
-model: auto
+# The run's `model` input, else the repository variable GH_AW_MODEL_AGENT_COPILOT, else "auto".
+# gh-aw resolves "auto" to a concrete model the Copilot account may not offer; try a model
+# cheaply with a manual run (limit 1) before setting the variable.
+model: ${{ github.event.inputs.model || vars.GH_AW_MODEL_AGENT_COPILOT || 'auto' }}
 engine:
   id: copilot
   concurrency:
@@ -54,12 +65,18 @@ steps:
   - name: Select this batch
     env:
       BATCH: ${{ github.event.inputs.batch }}
+      LIMIT: ${{ github.event.inputs.limit }}
     run: |
       case "$BATCH" in
         b[0-9][0-9][0-9]) ;;
         *) echo "invalid batch name: $BATCH" >&2; exit 1 ;;
       esac
-      cp ".antelope-triage/batches/$BATCH.json" .antelope-triage/batch.json
+      case "${LIMIT:-0}" in
+        ''|*[!0-9]*) echo "invalid limit: $LIMIT" >&2; exit 1 ;;
+      esac
+      jq --argjson n "${LIMIT:-0}" 'if $n > 0 then .roots |= .[:$n] else . end' \
+        ".antelope-triage/batches/$BATCH.json" > .antelope-triage/batch.json
+      echo "Judging $(jq '.roots | length' .antelope-triage/batch.json) root(s) from $BATCH."
 post-steps:
   # Every finished run leaves an artifact, so the dispatcher never waits on a silent failure.
   # The agent's first error line (e.g. an unavailable model) travels with it to the ranking.
@@ -89,6 +106,9 @@ safe-outputs:
   report-failed-jobs: false
 timeout-minutes: 20
 max-turns: 120
+# A hard cap per agent run (1 credit = $0.01); one batch of 12 used about 80 in a local trial.
+max-ai-credits: 500
+max-daily-ai-credits: -1
 ---
 # Triage Antelope root causes against the source
 
