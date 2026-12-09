@@ -250,7 +250,8 @@ jobs:
   # antelope-triage.md), then every root cause ranked by urgency. Verdicts are cached by root
   # and code and shared across runs and branches, so each root is judged once per change.
   # Runs on pushes to the branches this workflow watches, pull requests, and manual runs; forks
-  # cannot dispatch workflows. Check the agent setup with antelope-triage-check.yml.
+  # cannot dispatch workflows. To check the agent setup cheaply, run "Antelope result triage"
+  # by hand with limit 1.
   triage:
     name: Triage Antelope findings
     needs: analyze
@@ -272,19 +273,28 @@ jobs:
       actions: write # dispatch the triage workflow, read its artifacts
       pull-requests: write # post the ranked triage on the pull request
     env:
-      TRIAGE_BATCH_SIZE: 12
+      # Small on purpose: Copilot rate-limits the account, not the agent, so few roots per
+      # agent and one agent at a time keep each run under the limit. Raise them with the
+      # repository variables below on a plan with more headroom.
+      TRIAGE_BATCH_SIZE: ${{ vars.ANTELOPE_TRIAGE_BATCH_SIZE || '3' }}
+      # Findings shown per root cause; each one is resent on every agent turn.
+      TRIAGE_OCCURRENCES: ${{ vars.ANTELOPE_TRIAGE_OCCURRENCES || '2' }}
       # At most this many triage agents run at once (concurrency lanes in antelope-triage.md).
-      TRIAGE_LANES: 6
+      TRIAGE_LANES: ${{ vars.ANTELOPE_TRIAGE_LANES || '1' }}
       # Roots judged per run; the rest wait for later runs (new and severe ones go first).
-      # Batch size times lanes, so a run is one wave of agents. A first run (no earlier report
-      # to compare with) gets the larger first-run allowance, so later runs start from verdicts.
+      # A first run (no earlier report to compare with) gets the larger first-run allowance,
+      # so later runs start from verdicts.
       TRIAGE_MAX_ROOTS: >-
         ${{ needs.analyze.outputs.baseline == 'true'
-          && (vars.ANTELOPE_TRIAGE_MAX_ROOTS || '72')
-          || (vars.ANTELOPE_TRIAGE_FIRST_MAX_ROOTS || '216') }}
+          && (vars.ANTELOPE_TRIAGE_MAX_ROOTS || '6')
+          || (vars.ANTELOPE_TRIAGE_FIRST_MAX_ROOTS || '12') }}
+      # Finding families triaged, comma-separated; "all" triages every family.
+      TRIAGE_FAMILIES: ${{ vars.ANTELOPE_TRIAGE_FAMILIES || 'deadlock' }}
       # Kinds not triaged, comma-separated; "none" triages every kind.
       TRIAGE_EXCLUDE_KINDS: ${{ vars.ANTELOPE_TRIAGE_EXCLUDE_KINDS || 'compound-atomicity' }}
       TRIAGE_WAIT_MINUTES: 60
+      # Used when the account cannot run the default model (e.g. "auto" on some Copilot plans).
+      TRIAGE_FALLBACK_MODEL: ${{ vars.ANTELOPE_TRIAGE_FALLBACK_MODEL || 'gpt-4.1' }}
 
     steps:
       - name: Check out the triage scripts
@@ -339,6 +349,8 @@ jobs:
             --max-roots "$TRIAGE_MAX_ROOTS"
             --context "$context"
             --exclude-kinds "${TRIAGE_EXCLUDE_KINDS/#none/}"
+            --families "${TRIAGE_FAMILIES/#all/}"
+            --occurrences "$TRIAGE_OCCURRENCES"
             --github-output "$GITHUB_OUTPUT"
           )
           if [ -f "$RUNNER_TEMP/caches.txt" ]; then
@@ -374,12 +386,20 @@ jobs:
         run: |
           read -r -a batches <<< "$(jq -r 'join(" ")' <<< "$BATCHES")"
           read -r -a lanes <<< "$(jq -r 'map(tostring) | join(" ")' <<< "$LANES")"
+          # The default model first (GH_AW_MODEL_AGENT_COPILOT, else auto); if the account
+          # cannot use it, every batch from then on runs on the fixed fallback model.
+          model=""
+          since=()
+          used=()
           dispatch() {
+            since[$1]="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            used[$1]="$model"
             gh workflow run antelope-triage.lock.yml -R "$GITHUB_REPOSITORY" --ref "$REF" \
               -f antelope_run="$GITHUB_RUN_ID" -f batch="${batches[$1]}" \
-              -f lane="${lanes[$1]}" -f sha="$SHA"
-            echo "Dispatched ${batches[$1]} (lane ${lanes[$1]})."
+              -f lane="${lanes[$1]}" -f sha="$SHA" -f model="$model"
+            echo "Dispatched ${batches[$1]} (lane ${lanes[$1]}, model ${model:-default})."
           }
+          index() { echo $(( 10#${1#b} - 1 )); }
           next=0
           while [ "$next" -lt "${#batches[@]}" ] && [ "$next" -lt "$TRIAGE_LANES" ]; do
             dispatch "$next"
@@ -391,8 +411,10 @@ jobs:
           while [ "${#pending[@]}" -gt 0 ] && [ "$(date +%s)" -lt "$deadline" ]; do
             still=()
             for b in "${pending[@]}"; do
+              i="$(index "$b")"
+              # Only a result of this batch's latest dispatch counts.
               id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=antelope-triage-$GITHUB_RUN_ID-$b" \
-                --jq '.artifacts[0].id // empty')"
+                --jq "[.artifacts[] | select(.created_at >= \"${since[$i]}\")][0].id // empty")"
               if [ -z "$id" ]; then
                 still+=("$b")
                 continue
@@ -411,8 +433,19 @@ jobs:
                     next=$((next + 1))
                   done
                 fi
+                continue
+              fi
+              err="$(jq -r '.error // "unknown"' "$file" 2>/dev/null)"
+              if [ -n "$TRIAGE_FALLBACK_MODEL" ] && [ "${used[$i]}" != "$TRIAGE_FALLBACK_MODEL" ] \
+                  && grep -qiE 'not supported|unavailable|not available' <<< "$err"; then
+                if [ "$model" != "$TRIAGE_FALLBACK_MODEL" ]; then
+                  model="$TRIAGE_FALLBACK_MODEL"
+                  echo "::notice::The default model is not available ($err); using $model."
+                fi
+                dispatch "$i"
+                still+=("$b")
               else
-                echo "::warning::$b returned no verdicts: $(jq -r '.error // "unknown"' "$file" 2>/dev/null)"
+                echo "::warning::$b returned no verdicts: $err"
               fi
             done
             pending=("${still[@]}")

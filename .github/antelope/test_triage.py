@@ -236,6 +236,15 @@ class TriageTest(unittest.TestCase):
         d = triage.parse_diff("+++ b/a.rs\n@@ -1,1 +1,2 @@\n one\n+++ x\n+++ b/c.rs\n")
         self.assertEqual(d, {"a.rs": {1: "one", 2: "++ x"}, "c.rs": {}})
 
+    def test_only_listed_families_are_triaged(self):
+        fs = [finding("ANT-R-A"), finding("ANT-R-B", kind="dangling-acquire", family="ordering")]
+        (self.dir / "report.json").write_text(json.dumps({"findings": fs}))
+        triage.main(["plan", "--report", str(self.dir / "report.json"), "--out", str(self.dir / "plan"),
+                     "--families", "deadlock"])
+        p = json.loads((self.dir / "plan" / "plan.json").read_text())
+        self.assertEqual([r for b in p["batches"] for r in b["roots"]], ["ANT-R-A"])
+        self.assertEqual(p["excluded"], ["ANT-R-B"])
+
     def test_cap_limits_agents_per_run(self):
         fs = [finding(f"ANT-R-{i}") for i in range(5)]
         p = self.run_plan(fs, max_roots=3)

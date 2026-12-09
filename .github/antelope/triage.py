@@ -150,6 +150,12 @@ def slim_root(root_id: str, findings: list[dict]) -> dict:
     return out
 
 
+def kind_lines() -> dict[str, str]:
+    """The kind guide's one line per finding kind, by kind."""
+    return {m.group(1): m.group(2) for m in re.finditer(r"^- `([a-z-]+)`: (.+)$",
+                                                       KINDS.read_text(), re.M)}
+
+
 def taxonomy_markdown(tax: dict) -> str:
     out = []
     for v, d in tax["verdict"].items():
@@ -184,12 +190,13 @@ def plan(args) -> int:
     known = merged_cache(args.cache, pv)
 
     exclude = {k.strip() for k in (args.exclude_kinds or "").split(",") if k.strip()}
+    families = {f.strip() for f in (args.families or "").split(",") if f.strip()}
     cached, pending, excluded = {}, [], []
     for rid, fs in sorted(roots.items()):
         hit = known.get(cache_key(rid, fs, pv))
         if hit:
             cached[rid] = hit
-        elif fs[0]["kind"] in exclude:
+        elif fs[0]["kind"] in exclude or (families and fs[0]["family"] not in families):
             excluded.append(rid)
         else:
             pending.append(slim_root(rid, fs))
@@ -203,16 +210,25 @@ def plan(args) -> int:
 
     out = pathlib.Path(args.out)
     (out / "batches").mkdir(parents=True, exist_ok=True)
+    tax = taxonomy()
+    kinds = kind_lines()
+    # Everything an agent reads is resent on each of its turns, so each batch carries only
+    # its own kinds' guide and a compact taxonomy, in one file.
+    verdicts = {v: {r: clip(text, 140) for r, text in d["reasons"].items()}
+                for v, d in tax["verdict"].items()}
     batches = []
     for i in range(0, len(pending), args.batch_size):
         name = f"b{len(batches) + 1:03d}"
-        roots_in = pending[i : i + args.batch_size]
+        roots_in = [{**r, "occurrences": r["occurrences"][: args.occurrences]}
+                    for r in pending[i : i + args.batch_size]]
+        guide = {"kinds": {k: kinds[k] for k in sorted({r["kind"] for r in roots_in}) if k in kinds},
+                 "verdicts": verdicts}
         (out / "batches" / f"{name}.json").write_text(json.dumps(
-            {"batch": name, "roots": roots_in}, indent=1, ensure_ascii=False))
+            {"batch": name, "guide": guide, "roots": roots_in}, ensure_ascii=False,
+            separators=(",", ":")))
         batches.append({"batch": name, "lane": len(batches) % args.lanes,
                         "roots": [r["root_id"] for r in roots_in]})
 
-    tax = taxonomy()
     (out / "taxonomy.md").write_text(taxonomy_markdown(tax))
     (out / "kinds.md").write_text(KINDS.read_text())
     (out / "plan.json").write_text(json.dumps({
@@ -222,6 +238,7 @@ def plan(args) -> int:
         "skipped": skipped,
         "excluded": excluded,
         "excluded_kinds": sorted(exclude),
+        "families": sorted(families),
         "context": args.context,
     }, indent=1))
     print(f"{len(roots)} root causes: {len(cached)} cached, {len(pending)} to triage in "
@@ -300,7 +317,8 @@ TIERS = [
     ("pending", "Not triaged yet",
      "No verdict yet: over this run's cap, or its agent failed. Later runs pick these up."),
     ("excluded", "Excluded from triage",
-     "Kinds this repository does not triage yet (ANTELOPE_TRIAGE_EXCLUDE_KINDS)."),
+     "Families and kinds this repository does not triage yet (ANTELOPE_TRIAGE_FAMILIES, "
+     "ANTELOPE_TRIAGE_EXCLUDE_KINDS)."),
 ]
 # Roots without a verdict have nothing to rank by; they are listed apart, collapsed.
 UNRANKED = ("pending", "excluded")
@@ -646,6 +664,10 @@ def main(argv=None) -> int:
     pl.add_argument("--max-roots", type=int)
     pl.add_argument("--exclude-kinds", default="",
                     help="comma-separated finding kinds not to triage (e.g. compound-atomicity)")
+    pl.add_argument("--occurrences", type=int, default=MAX_OCCURRENCES,
+                    help="findings shown per root cause (each adds to every agent turn)")
+    pl.add_argument("--families", default="",
+                    help="comma-separated finding families to triage (e.g. deadlock); empty: all")
     pl.add_argument("--context", type=json.loads, default={},
                     help="JSON passed through to the ranker (run id, sha, PR number)")
     pl.add_argument("--github-output")
