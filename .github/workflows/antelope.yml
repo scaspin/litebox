@@ -296,7 +296,7 @@ jobs:
             || (github.event_name == 'pull_request'
                 && github.event.pull_request.head.repo.full_name == github.repository)) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     # One triage at a time, so a run starts after the previous one and reuses its verdicts.
     concurrency:
       group: antelope-triage
@@ -309,7 +309,8 @@ jobs:
       # Small on purpose: Copilot rate-limits the account, not the agent, so few roots per
       # agent and one agent at a time keep each run under the limit. Raise them with the
       # repository variables below on a plan with more headroom.
-      TRIAGE_BATCH_SIZE: ${{ vars.ANTELOPE_TRIAGE_BATCH_SIZE || '3' }}
+      # One root cause per agent: read the guide, read the root, write the verdict.
+      TRIAGE_BATCH_SIZE: ${{ vars.ANTELOPE_TRIAGE_BATCH_SIZE || '1' }}
       # Findings shown per root cause; each one is resent on every agent turn.
       TRIAGE_OCCURRENCES: ${{ vars.ANTELOPE_TRIAGE_OCCURRENCES || '2' }}
       # At most this many triage agents run at once (concurrency lanes in antelope-triage.md).
@@ -325,7 +326,8 @@ jobs:
       TRIAGE_FAMILIES: ${{ vars.ANTELOPE_TRIAGE_FAMILIES || 'deadlock' }}
       # Kinds not triaged, comma-separated; "none" triages every kind.
       TRIAGE_EXCLUDE_KINDS: ${{ vars.ANTELOPE_TRIAGE_EXCLUDE_KINDS || 'compound-atomicity' }}
-      TRIAGE_WAIT_MINUTES: 60
+      # Agents run one at a time, a few minutes each; a first run triages up to 12.
+      TRIAGE_WAIT_MINUTES: 100
 
     steps:
       - name: Check out the triage scripts
