@@ -246,6 +246,38 @@ jobs:
             gh pr comment "$PR" -R "$GITHUB_REPOSITORY" --body-file "$RUNNER_TEMP/comment.md"
           fi
 
+  # A push to a branch with an open pull request starts this workflow twice, once per event.
+  # Only the pull request run triages, so the same commit is not triaged twice.
+  triage-gate:
+    name: Decide whether this run triages
+    needs: analyze
+    if: ${{ !cancelled() && needs.analyze.result != 'skipped' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      pull-requests: read
+    outputs:
+      run: ${{ steps.gate.outputs.run }}
+    steps:
+      - name: Look for an open pull request from this branch
+        id: gate
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          BRANCH: ${{ github.ref_name }}
+        run: |
+          if [ "$EVENT" = push ]; then
+            pr="$(gh pr list -R "$GITHUB_REPOSITORY" --head "$BRANCH" --base "$BASELINE_BRANCH" \
+              --state open --json number --jq '.[0].number // empty')"
+            if [ -n "$pr" ]; then
+              echo "::notice::Pull request #$pr triages this commit; skipping triage on the push."
+              echo "run=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+          echo "run=true" >> "$GITHUB_OUTPUT"
+
   # One Copilot agent per batch of root causes without a cached verdict (gh-aw, see
   # antelope-triage.md), then every root cause ranked by urgency. Verdicts are cached by root
   # and code and shared across runs and branches, so each root is judged once per change.
@@ -254,10 +286,11 @@ jobs:
   # by hand with limit 1.
   triage:
     name: Triage Antelope findings
-    needs: analyze
+    needs: [analyze, triage-gate]
     if: >-
       ${{ !cancelled()
         && needs.analyze.result != 'skipped'
+        && needs.triage-gate.outputs.run == 'true'
         && (github.event_name == 'workflow_dispatch'
             || github.event_name == 'push'
             || (github.event_name == 'pull_request'
@@ -293,8 +326,6 @@ jobs:
       # Kinds not triaged, comma-separated; "none" triages every kind.
       TRIAGE_EXCLUDE_KINDS: ${{ vars.ANTELOPE_TRIAGE_EXCLUDE_KINDS || 'compound-atomicity' }}
       TRIAGE_WAIT_MINUTES: 60
-      # Used when the account cannot run the default model (e.g. "auto" on some Copilot plans).
-      TRIAGE_FALLBACK_MODEL: ${{ vars.ANTELOPE_TRIAGE_FALLBACK_MODEL || 'gpt-4.1' }}
 
     steps:
       - name: Check out the triage scripts
@@ -386,18 +417,14 @@ jobs:
         run: |
           read -r -a batches <<< "$(jq -r 'join(" ")' <<< "$BATCHES")"
           read -r -a lanes <<< "$(jq -r 'map(tostring) | join(" ")' <<< "$LANES")"
-          # The default model first (GH_AW_MODEL_AGENT_COPILOT, else auto); if the account
-          # cannot use it, every batch from then on runs on the fixed fallback model.
-          model=""
+          # The model is the triage workflow's default (pinned there).
           since=()
-          used=()
           dispatch() {
             since[$1]="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-            used[$1]="$model"
             gh workflow run antelope-triage.lock.yml -R "$GITHUB_REPOSITORY" --ref "$REF" \
               -f antelope_run="$GITHUB_RUN_ID" -f batch="${batches[$1]}" \
-              -f lane="${lanes[$1]}" -f sha="$SHA" -f model="$model"
-            echo "Dispatched ${batches[$1]} (lane ${lanes[$1]}, model ${model:-default})."
+              -f lane="${lanes[$1]}" -f sha="$SHA"
+            echo "Dispatched ${batches[$1]} (lane ${lanes[$1]})."
           }
           index() { echo $(( 10#${1#b} - 1 )); }
           next=0
@@ -435,18 +462,7 @@ jobs:
                 fi
                 continue
               fi
-              err="$(jq -r '.error // "unknown"' "$file" 2>/dev/null)"
-              if [ -n "$TRIAGE_FALLBACK_MODEL" ] && [ "${used[$i]}" != "$TRIAGE_FALLBACK_MODEL" ] \
-                  && grep -qiE 'not supported|unavailable|not available' <<< "$err"; then
-                if [ "$model" != "$TRIAGE_FALLBACK_MODEL" ]; then
-                  model="$TRIAGE_FALLBACK_MODEL"
-                  echo "::notice::The default model is not available ($err); using $model."
-                fi
-                dispatch "$i"
-                still+=("$b")
-              else
-                echo "::warning::$b returned no verdicts: $err"
-              fi
+              echo "::warning::$b returned no verdicts: $(jq -r '.error // "unknown"' "$file" 2>/dev/null)"
             done
             pending=("${still[@]}")
             # Every dispatched batch failed: dispatching the rest would fail the same way.

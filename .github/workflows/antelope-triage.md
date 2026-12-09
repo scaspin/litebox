@@ -26,17 +26,17 @@ on:
         default: "0"
         type: string
       model:
-        description: "Copilot model for this run; empty uses the repository variable GH_AW_MODEL_AGENT_COPILOT"
+        description: "Copilot model for this run; empty uses GH_AW_MODEL_AGENT_COPILOT, else gpt-4.1"
         required: false
         default: ""
         type: string
 # Each batch is its own run; within a lane, batches queue instead of cancelling each other.
 concurrency:
   group: "antelope-triage-${{ github.event.inputs.antelope_run }}-${{ github.event.inputs.batch }}"
-# The run's `model` input, else the repository variable GH_AW_MODEL_AGENT_COPILOT, else "auto".
-# gh-aw resolves "auto" to a concrete model the Copilot account may not offer; try a model
-# cheaply with a manual run (limit 1) before setting the variable.
-model: ${{ github.event.inputs.model || vars.GH_AW_MODEL_AGENT_COPILOT || 'auto' }}
+# Pinned to gpt-4.1, the model this repository's Copilot plan accepts ("auto" is refused).
+# A manual run's `model` input or the repository variable GH_AW_MODEL_AGENT_COPILOT overrides
+# it; try a model cheaply with a manual run (limit 1) first.
+model: ${{ github.event.inputs.model || vars.GH_AW_MODEL_AGENT_COPILOT || 'gpt-4.1' }}
 engine:
   id: copilot
   concurrency:
@@ -90,7 +90,7 @@ post-steps:
       if [ ! -s /tmp/gh-aw/agent/verdicts.json ]; then
         # The first agent line (not the harness's own) naming the failure, e.g. an unusable model.
         reason="$(grep -v '^\[' /tmp/gh-aw/agent-stdio.log 2>/dev/null \
-          | grep -m1 -iE 'error|not supported|unavailable|not available' | cut -c1-300 || true)"
+          | grep -m1 -iE 'error|not supported|unavailable|not available|rate limit' | cut -c1-300 || true)"
         jq -n --arg e "${reason:-the agent wrote no verdicts}" '{verdicts: [], error: $e}' \
           > /tmp/gh-aw/agent/verdicts.json
       fi
