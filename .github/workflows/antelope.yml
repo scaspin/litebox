@@ -335,6 +335,15 @@ jobs:
           persist-credentials: false
           sparse-checkout: .github
 
+      # The analyzed commit: its code goes into each batch, so agents judge without searching,
+      # and review comments are checked against it.
+      - name: Check out the analyzed commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: head
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
+          persist-credentials: false
+
       - name: Download this run's Antelope report
         id: report
         continue-on-error: true
@@ -375,6 +384,7 @@ jobs:
             plan
             --report "$RUNNER_TEMP/report/antelope-results.json"
             --out "$RUNNER_TEMP/plan"
+            --source head
             --batch-size "$TRIAGE_BATCH_SIZE"
             --lanes "$TRIAGE_LANES"
             --max-roots "$TRIAGE_MAX_ROOTS"
@@ -522,14 +532,6 @@ jobs:
 
       # True positives in files this pull request changes get a review comment on the code: on
       # the cited line when the diff has it, else on the nearest changed line, else on the file.
-      - name: Check out the pull request head
-        if: steps.rank.outcome == 'success' && github.event_name == 'pull_request'
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          path: head
-          ref: ${{ github.event.pull_request.head.sha }}
-          persist-credentials: false
-
       - name: Comment true positives on the changed code
         if: steps.rank.outcome == 'success' && github.event_name == 'pull_request'
         continue-on-error: true

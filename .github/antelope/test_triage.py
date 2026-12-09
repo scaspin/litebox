@@ -245,6 +245,26 @@ class TriageTest(unittest.TestCase):
         self.assertEqual([r for b in p["batches"] for r in b["roots"]], ["ANT-R-A"])
         self.assertEqual(p["excluded"], ["ANT-R-B"])
 
+    def test_batches_carry_the_code_to_judge(self):
+        src = self.dir / "src"
+        (src / "src").mkdir(parents=True)
+        (src / "src" / "a.rs").write_text(
+            "fn f(&self) {\n    let g = self.m.lock();\n    self.helper();\n}\n\n"
+            "fn helper(&self) {\n    let h = self.m.lock();\n}\n\n"
+            "#[test]\nfn uses_lock() {\n    let t = s.m.lock();\n}\n\n"
+            "fn unrelated() {\n    other();\n}\n")
+        f = finding("ANT-R-A")
+        f["locations"] = [{"role": "function", "function": "k::f", "resolution": "function",
+                           "at": {"file": "src/a.rs", "line": 1, "col": 1}}]
+        (self.dir / "report.json").write_text(json.dumps({"findings": [f]}))
+        triage.main(["plan", "--report", str(self.dir / "report.json"), "--out", str(self.dir / "plan"),
+                     "--source", str(src)])
+        root = json.loads((self.dir / "plan" / "batches" / "b001.json").read_text())["roots"][0]
+        got = {s["function"]: s["code"] for s in root["source"]}
+        self.assertEqual(set(got), {"f", "helper"}, "cited site, then the lock's other taker")
+        self.assertIn(">>   2|     let g = self.m.lock();", got["f"])
+        self.assertIn(">>   7|     let h = self.m.lock();", got["helper"])
+
     def test_cap_limits_agents_per_run(self):
         fs = [finding(f"ANT-R-{i}") for i in range(5)]
         p = self.run_plan(fs, max_roots=3)

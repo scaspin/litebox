@@ -124,6 +124,111 @@ def site_text(site: dict, short: bool = False) -> str:
     return text
 
 
+FN_START = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?(default\s+)?(const\s+)?(async\s+)?(unsafe\s+)?"
+                      r"(extern\s+\"[^\"]*\"\s+)?fn\s")
+CODE_LINES_PER_ROOT = 160
+LONG_FUNCTION = 60  # longer functions show their signature and the lines around the lock
+AROUND = 4
+
+
+def function_span(lines: list[str], line: int) -> tuple[int, int] | None:
+    """1-based first and last line of the function containing (or starting at) `line`."""
+    start = next((n for n in range(line, max(0, line - 300), -1)
+                  if FN_START.match(lines[n - 1])), None)
+    if start is None:
+        return None
+    depth, opened = 0, False
+    for n in range(start, min(len(lines), start + 600) + 1):
+        code = re.sub(r'"(\\.|[^"\\])*"|//.*$', "", lines[n - 1])
+        depth += code.count("{") - code.count("}")
+        opened = opened or "{" in code
+        if opened and depth <= 0:
+            return start, n
+        if not opened and code.rstrip().endswith(";"):
+            return start, n  # a declaration without a body
+    return start, min(len(lines), start + 600)
+
+
+class SourceTree:
+    """The analyzed commit's Rust files, read once per plan."""
+
+    def __init__(self, root: pathlib.Path):
+        self.root = root.resolve()
+        self._lines: dict[str, list[str]] = {}
+
+    def lines(self, rel: str) -> list[str] | None:
+        if rel not in self._lines:
+            path = (self.root / rel).resolve()
+            ok = path.is_relative_to(self.root) and path.is_file()
+            self._lines[rel] = path.read_text(errors="replace").splitlines() if ok else None
+        return self._lines[rel]
+
+    def rust_files(self) -> list[str]:
+        if not hasattr(self, "_files"):
+            self._files = sorted(str(p.relative_to(self.root)) for p in self.root.rglob("*.rs")
+                                 if "target" not in p.relative_to(self.root).parts)
+        return self._files
+
+
+def excerpt(lines: list[str], span: tuple[int, int], marked: set[int]) -> list[str]:
+    """Numbered lines of a function; long ones cut to the signature and the marked regions."""
+    first, last = span
+    keep = set(range(first, last + 1))
+    if last - first + 1 > LONG_FUNCTION:
+        around = {k for m in marked for k in range(m - AROUND, m + AROUND + 1)}
+        keep = {n for n in keep if n in around} | set(range(first, min(last, first + 14) + 1)
+                                                         if not marked else [first])
+    text, prev = [], None
+    for n in sorted(keep):
+        if prev is not None and n != prev + 1:
+            text.append("     …")
+        text.append(f"{'>>' if n in marked else '  '}{n:4}| {lines[n - 1].rstrip()[:160]}")
+        prev = n
+    return text
+
+
+def code_context(findings: list[dict], tree: SourceTree, occurrences: int) -> list[dict]:
+    """The source an agent needs to judge a root, so it need not search: each cited site's
+    enclosing function, then the functions that acquire the reported lock field. Lines that
+    touch the field are marked `>>`; long functions are cut to the parts around them."""
+    field = (findings[0].get("detail") or "").split(" ")[0].rsplit(".", 1)[-1]
+    if not re.fullmatch(r"[A-Za-z_]\w*", field):
+        field = ""
+    uses = re.compile(rf"\b{field}\b") if field else None
+    acquires = re.compile(rf"\b{field}\s*\.\s*(lock|read|write|try_\w+)\s*\(") if field else None
+    cited = [(loc["at"]["file"], loc["at"]["line"], loc.get("resolution"))
+             for f in findings[:occurrences] for loc in f.get("locations", [])[:MAX_SITES]
+             if (loc.get("at") or {}).get("file") and loc["at"].get("line")]
+    sites = [(file, line, res != "function") for file, line, res in cited]
+    if acquires:
+        files = sorted(tree.rust_files(), key=lambda p: p not in {c[0] for c in cited})
+        for rel in files:
+            for n, text in enumerate(tree.lines(rel) or [], 1):
+                if acquires.search(text):
+                    sites.append((rel, n, True))
+    spans, budget, out = set(), CODE_LINES_PER_ROOT, []
+    for rel, line, exact in sites:
+        lines = tree.lines(rel)
+        span = function_span(lines, line) if lines and line <= len(lines) else None
+        if not span or (rel, span) in spans:
+            continue
+        spans.add((rel, span))
+        if any("#[test]" in lines[n - 1] for n in range(max(1, span[0] - 3), span[0])):
+            continue  # a unit test exercises the lock; it does not decide the verdict
+        marked = {n for n in range(span[0], span[1] + 1) if uses and uses.search(lines[n - 1])}
+        marked |= {line} if exact else set()
+        text = excerpt(lines, span, marked)
+        if len(text) > budget:
+            continue
+        budget -= len(text)
+        name = re.search(r"\bfn\s+(\w+)", lines[span[0] - 1])
+        out.append({"file": rel, "function": name.group(1) if name else "",
+                    "lines": f"{span[0]}-{span[1]}", "code": "\n".join(text)})
+        if budget < 10:
+            break
+    return out
+
+
 def slim_root(root_id: str, findings: list[dict]) -> dict:
     """What an agent needs to judge a root cause, bounded in size."""
     first = findings[0]
@@ -212,6 +317,7 @@ def plan(args) -> int:
     (out / "batches").mkdir(parents=True, exist_ok=True)
     tax = taxonomy()
     kinds = kind_lines()
+    tree = SourceTree(pathlib.Path(args.source)) if args.source else None
     # Everything an agent reads is resent on each of its turns, so each batch carries only
     # its own kinds' guide and a compact taxonomy, in one file.
     verdicts = {v: {r: clip(text, 140) for r, text in d["reasons"].items()}
@@ -221,6 +327,9 @@ def plan(args) -> int:
         name = f"b{len(batches) + 1:03d}"
         roots_in = [{**r, "occurrences": r["occurrences"][: args.occurrences]}
                     for r in pending[i : i + args.batch_size]]
+        if tree:
+            for r in roots_in:
+                r["source"] = code_context(roots[r["root_id"]], tree, args.occurrences)
         guide = {"kinds": {k: kinds[k] for k in sorted({r["kind"] for r in roots_in}) if k in kinds},
                  "verdicts": verdicts}
         (out / "batches" / f"{name}.json").write_text(json.dumps(
@@ -664,6 +773,8 @@ def main(argv=None) -> int:
     pl.add_argument("--max-roots", type=int)
     pl.add_argument("--exclude-kinds", default="",
                     help="comma-separated finding kinds not to triage (e.g. compound-atomicity)")
+    pl.add_argument("--source", help="checkout of the analyzed commit, to put each root's code "
+                                     "in its batch so agents need not search")
     pl.add_argument("--occurrences", type=int, default=MAX_OCCURRENCES,
                     help="findings shown per root cause (each adds to every agent turn)")
     pl.add_argument("--families", default="",
