@@ -315,13 +315,13 @@ jobs:
       TRIAGE_OCCURRENCES: ${{ vars.ANTELOPE_TRIAGE_OCCURRENCES || '2' }}
       # At most this many triage agents run at once (concurrency lanes in antelope-triage.md).
       TRIAGE_LANES: ${{ vars.ANTELOPE_TRIAGE_LANES || '1' }}
-      # Roots judged per run; the rest wait for later runs (new and severe ones go first).
-      # A first run (no earlier report to compare with) gets the larger first-run allowance,
-      # so later runs start from verdicts.
+      # Roots judged per run, one agent each; the rest wait for later runs (new and severe
+      # ones go first) and are listed as not triaged yet. A first run (no earlier report to
+      # compare with) may get a larger allowance.
       TRIAGE_MAX_ROOTS: >-
         ${{ needs.analyze.outputs.baseline == 'true'
-          && (vars.ANTELOPE_TRIAGE_MAX_ROOTS || '6')
-          || (vars.ANTELOPE_TRIAGE_FIRST_MAX_ROOTS || '12') }}
+          && (vars.ANTELOPE_TRIAGE_MAX_ROOTS || '1')
+          || (vars.ANTELOPE_TRIAGE_FIRST_MAX_ROOTS || '1') }}
       # Finding families triaged, comma-separated; "all" triages every family.
       TRIAGE_FAMILIES: ${{ vars.ANTELOPE_TRIAGE_FAMILIES || 'deadlock' }}
       # Kinds not triaged, comma-separated; "none" triages every kind.
