@@ -55,12 +55,10 @@ tools:
   github: false
   edit:
   bash: ["cat"]
+# No source tree: each root file carries the code to judge it, and an agent given the tree
+# spends its call budget reading whole source files instead of deciding.
+checkout: false
 steps:
-  - name: Check out the analyzed commit
-    uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-    with:
-      ref: ${{ github.event.inputs.sha }}
-      persist-credentials: false
   - name: Download the triage plan
     uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
     with:
