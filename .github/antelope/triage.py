@@ -126,9 +126,12 @@ def site_text(site: dict, short: bool = False) -> str:
 
 FN_START = re.compile(r"^\s*(pub(\([^)]*\))?\s+)?(default\s+)?(const\s+)?(async\s+)?(unsafe\s+)?"
                       r"(extern\s+\"[^\"]*\"\s+)?fn\s")
-CODE_LINES_PER_ROOT = 160
+# The Copilot CLI hands a model only a limited amount of one command's output (a 20.8 KB batch
+# was cut off), so each root's file stays near 8 KB: about 5.5 KB of it code.
+CODE_BYTES_PER_ROOT = 5500
 LONG_FUNCTION = 60  # longer functions show their signature and the lines around the lock
 AROUND = 4
+MAX_HELD = 8  # operations shown after a lock was taken, per function
 
 
 def function_span(lines: list[str], line: int) -> tuple[int, int] | None:
@@ -170,19 +173,29 @@ class SourceTree:
         return self._files
 
 
-def excerpt(lines: list[str], span: tuple[int, int], marked: set[int]) -> list[str]:
-    """Numbered lines of a function; long ones cut to the signature and the marked regions."""
+# Operations that matter while a lock is held: another lock, blocking or I/O, callbacks.
+HELD_OPS = re.compile(r"\.(lock|read|write|try_\w+)\s*\(|\b(read|write|pread|pwrite|sleep|"
+                      r"wait\w*|recv\w*|send\w*|join|block_on|on_\w+|notify\w*)\s*\(|"
+                      r"\b\w*(mmap|mprotect|munmap)\w*\s*\(")
+
+
+def excerpt(lines: list[str], span: tuple[int, int], marked: set[int],
+            held: set[int] = frozenset()) -> list[str]:
+    """Numbered lines of a function; long ones cut to the signature and the marked regions.
+    `>>` marks lines touching the lock, `->` operations after it was taken."""
     first, last = span
     keep = set(range(first, last + 1))
     if last - first + 1 > LONG_FUNCTION:
         around = {k for m in marked for k in range(m - AROUND, m + AROUND + 1)}
+        around |= set(held)
         keep = {n for n in keep if n in around} | set(range(first, min(last, first + 14) + 1)
                                                          if not marked else [first])
     text, prev = [], None
     for n in sorted(keep):
         if prev is not None and n != prev + 1:
             text.append("     …")
-        text.append(f"{'>>' if n in marked else '  '}{n:4}| {lines[n - 1].rstrip()[:160]}")
+        tag = ">>" if n in marked else "->" if n in held else "  "
+        text.append(f"{tag}{n:4}| {lines[n - 1].rstrip()[:160]}")
         prev = n
     return text
 
@@ -206,7 +219,7 @@ def code_context(findings: list[dict], tree: SourceTree, occurrences: int) -> li
             for n, text in enumerate(tree.lines(rel) or [], 1):
                 if acquires.search(text):
                     sites.append((rel, n, True))
-    spans, budget, out = set(), CODE_LINES_PER_ROOT, []
+    spans, budget, out, candidates = set(), CODE_BYTES_PER_ROOT, [], []
     for rel, line, exact in sites:
         lines = tree.lines(rel)
         span = function_span(lines, line) if lines and line <= len(lines) else None
@@ -217,16 +230,53 @@ def code_context(findings: list[dict], tree: SourceTree, occurrences: int) -> li
             continue  # a unit test exercises the lock; it does not decide the verdict
         marked = {n for n in range(span[0], span[1] + 1) if uses and uses.search(lines[n - 1])}
         marked |= {line} if exact else set()
-        text = excerpt(lines, span, marked)
-        if len(text) > budget:
-            continue
-        budget -= len(text)
+        taken = [n for n in marked if acquires and acquires.search(lines[n - 1])]
+        held = sorted(n for n in range(min(taken) + 1, span[1] + 1)
+                      if n not in marked and HELD_OPS.search(lines[n - 1]))[:MAX_HELD] if taken else []
         name = re.search(r"\bfn\s+(\w+)", lines[span[0] - 1])
-        out.append({"file": rel, "function": name.group(1) if name else "",
-                    "lines": f"{span[0]}-{span[1]}", "code": "\n".join(text)})
-        if budget < 10:
-            break
+        # What decides most verdicts first: the lock taken with work done under it, then
+        # the lock taken or touched, then the cited functions.
+        rank = 0 if held else 1 if taken else 2 if marked else 3
+        candidates.append((rank, len(candidates), {
+            "file": rel, "function": name.group(1) if name else "",
+            "lines": f"{span[0]}-{span[1]}",
+            "code": "\n".join(excerpt(lines, span, marked, set(held)))}))
+    for _, _, c in sorted(candidates, key=lambda c: c[:2]):
+        size = len(c["code"].encode())
+        if size <= budget:
+            out.append(c)
+            budget -= size
     return out
+
+
+def guide_markdown(guide: dict) -> str:
+    out = ["# Guide", "", "What each kind claims:", ""]
+    out += [f"- `{k}`: {text}" for k, text in guide["kinds"].items()]
+    out += ["", "Verdicts and their allowed reasons (`reason`: when it applies):", ""]
+    for v, reasons in guide["verdicts"].items():
+        out.append(f"{v}:")
+        out += [f"- `{r}`: {text}" for r, text in reasons.items()]
+    return "\n".join(out) + "\n"
+
+
+def root_markdown(r: dict, n: int, total: int) -> str:
+    """One root as the agent reads it. All of it is untrusted data from the analysis."""
+    out = [f"# Root {n}: {r['root_id']}", "",
+           f"{r['kind']} on `{r['detail']}`: {r['n_findings']} finding(s)"
+           + (", new in this change" if r.get("new_in_this_change") else ""), ""]
+    for i, o in enumerate(r["occurrences"], 1):
+        out.append(f"Occurrence {i}: {o['location']}")
+        out += [f"- operation: {s}" for s in o["operations"]]
+        out += [f"- witness: {w}" for w in o["witness"][:6]]
+        out.append("")
+    if r.get("more_occurrences"):
+        out += [f"({r['more_occurrences']} more occurrences not shown.)", ""]
+    for s in r.get("source", []):
+        out += [f"## {s['file']}: fn {s['function']} (lines {s['lines']})", "", "```rust",
+                s["code"], "```", ""]
+    if not r.get("source"):
+        out += ["(No source excerpt: search the tree for the operations above.)", ""]
+    return "\n".join(out)
 
 
 def slim_root(root_id: str, findings: list[dict]) -> dict:
@@ -335,6 +385,13 @@ def plan(args) -> int:
         (out / "batches" / f"{name}.json").write_text(json.dumps(
             {"batch": name, "guide": guide, "roots": roots_in}, ensure_ascii=False,
             separators=(",", ":")))
+        # What the agent reads: Markdown with code as code, one file per root, each small
+        # enough for the agent's command output.
+        md_dir = out / "batches" / name
+        md_dir.mkdir(exist_ok=True)
+        (md_dir / "guide.md").write_text(guide_markdown(guide))
+        for n, r in enumerate(roots_in, 1):
+            (md_dir / f"root-{n}.md").write_text(root_markdown(r, n, len(roots_in)))
         batches.append({"batch": name, "lane": len(batches) % args.lanes,
                         "roots": [r["root_id"] for r in roots_in]})
 
