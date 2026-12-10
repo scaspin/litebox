@@ -50,13 +50,14 @@ jobs:
 
       # Results are reused when nothing analyzed changed: the same Antelope revision and the same
       # LiteBox files outside .github/ (a push that only edits workflows does not re-analyze).
-      # Bump the "v1" when the analysis options in "Run Antelope" change.
+      # Bump the "v2" when the analysis options in "Run Antelope" change.
       - name: Look up an earlier analysis of this code
         id: results
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: litebox/antelope-reuse
-          key: antelope-results-v1-${{ runner.os }}-${{ steps.pin.outputs.rev }}-${{ hashFiles('litebox/**', '!litebox/.github/**', '!litebox/target/**') }}
+          # hashFiles includes hidden files: leave out .git, which differs on every checkout.
+          key: antelope-results-v2-${{ runner.os }}-${{ steps.pin.outputs.rev }}-${{ hashFiles('litebox/**', '!litebox/.git/**', '!litebox/.github/**', '!litebox/target/**', '!litebox/antelope-reuse/**') }}
 
       - name: Reuse the earlier results
         if: steps.results.outputs.cache-hit == 'true'
