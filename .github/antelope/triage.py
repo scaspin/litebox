@@ -355,9 +355,12 @@ def plan(args) -> int:
             excluded.append(rid)
         else:
             pending.append(slim_root(rid, fs))
-    # A capped run spends its agents where a PR changed something, then on the most severe kinds.
-    pending.sort(key=lambda r: (not r["new_in_this_change"], -FAMILY.get(r["family"], 0),
-                                -r["n_findings"], r["root_id"]))
+    # A capped run spends its agents where a PR changed something, then on the kinds listed in
+    # --kind-order (e.g. those Antelope reports more precisely), then on the most severe kinds.
+    order = [k.strip() for k in (args.kind_order or "").split(",") if k.strip()]
+    kind_rank = {k: i for i, k in enumerate(order)}
+    pending.sort(key=lambda r: (not r["new_in_this_change"], kind_rank.get(r["kind"], len(order)),
+                                -FAMILY.get(r["family"], 0), -r["n_findings"], r["root_id"]))
     skipped = []
     if args.max_roots is not None and len(pending) > args.max_roots:
         skipped = [r["root_id"] for r in pending[args.max_roots:]]
@@ -577,6 +580,10 @@ def rank(args) -> int:
             "verdict_source": source,
         })
     ranked.sort(key=lambda r: (-r["urgency"], r["root_id"]))
+    # A pull request is done with triage when every root it introduced, of the kinds this
+    # repository triages, has a verdict; excluded kinds are counted apart.
+    status["untriaged_new"] = sum(r["new"] and r["tier"] == "pending" for r in ranked)
+    status["excluded_new"] = sum(r["new"] and r["tier"] == "excluded" for r in ranked)
 
     # The cache keeps the verdicts of roots still reported, at the code they judged.
     cache = {"prompt_version": pv, "verdicts": {}}
@@ -596,6 +603,7 @@ def rank(args) -> int:
     if args.github_output:
         with open(args.github_output, "a") as gh:
             gh.write(f"failed={'true' if status['failed'] else 'false'}\n")
+            gh.write(f"untriaged_new={status['untriaged_new']}\n")
     counts = {t: sum(r["tier"] == t for r in ranked) for t, *_ in TIERS}
     print(f"ranked {len(ranked)} root causes: {counts}; {len(fresh)} judged this run; "
           f"{ok_batches}/{len(plan_['batches'])} batches returned verdicts; {len(problems)} problems")
@@ -625,6 +633,11 @@ def render(ranked: list[dict], problems: list[str], plan_: dict, status: dict,
         + f". Verdicts: {judged} from agents this run, {cached} cached"
         + (f", {len(plan_['skipped'])} over the per-run cap" if plan_.get("skipped") else "")
         + ".\n")
+    if status.get("untriaged_new"):
+        out.append(
+            f"> [!IMPORTANT]\n> **{status['untriaged_new']} root causes new in this change are not "
+            "triaged yet.** The check passes once every one has a verdict; each push or rerun "
+            "triages more.\n")
 
     def table(rows):
         shown = rows if limit is None else rows[:limit]
@@ -836,6 +849,8 @@ def main(argv=None) -> int:
                     help="findings shown per root cause (each adds to every agent turn)")
     pl.add_argument("--families", default="",
                     help="comma-separated finding families to triage (e.g. deadlock); empty: all")
+    pl.add_argument("--kind-order", default="",
+                    help="comma-separated kinds to triage first, in this order")
     pl.add_argument("--context", type=json.loads, default={},
                     help="JSON passed through to the ranker (run id, sha, PR number)")
     pl.add_argument("--github-output")

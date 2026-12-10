@@ -48,7 +48,25 @@ jobs:
         shell: bash
         run: echo "rev=$(tr -d '[:space:]' < litebox/.config/.antelope/antelope-rev)" >> "$GITHUB_OUTPUT"
 
+      # Results are reused when nothing analyzed changed: the same Antelope revision and the same
+      # LiteBox files outside .github/ (a push that only edits workflows does not re-analyze).
+      # Bump the "v1" when the analysis options in "Run Antelope" change.
+      - name: Look up an earlier analysis of this code
+        id: results
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: litebox/antelope-reuse
+          key: antelope-results-v1-${{ runner.os }}-${{ steps.pin.outputs.rev }}-${{ hashFiles('litebox/**', '!litebox/.github/**', '!litebox/target/**') }}
+
+      - name: Reuse the earlier results
+        if: steps.results.outputs.cache-hit == 'true'
+        shell: bash
+        run: |
+          cp litebox/antelope-reuse/* litebox/
+          echo "::notice::The analyzed code is unchanged since an earlier run; reusing its Antelope results."
+
       - name: Check out Antelope
+        if: steps.results.outputs.cache-hit != 'true'
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: scaspin/antelope
@@ -59,6 +77,7 @@ jobs:
 
       # Needed even when the build is cached: the driver loads rustc's libraries at run time.
       - name: Install Antelope Rust toolchain
+        if: steps.results.outputs.cache-hit != 'true'
         shell: bash
         run: |
           TOOLCHAIN="$(awk -F'"' '/channel/{print $2}' \
@@ -73,13 +92,14 @@ jobs:
 
       - name: Restore Antelope build
         id: antelope-cache
+        if: steps.results.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/antelope-install
           key: antelope-${{ runner.os }}-${{ steps.pin.outputs.rev }}-${{ env.ANTELOPE_TOOLCHAIN }}
 
       - name: Build and install Antelope
-        if: steps.antelope-cache.outputs.cache-hit != 'true'
+        if: steps.results.outputs.cache-hit != 'true' && steps.antelope-cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           cargo +"$ANTELOPE_TOOLCHAIN" install \
@@ -88,10 +108,12 @@ jobs:
             --root "$RUNNER_TEMP/antelope-install"
 
       - name: Add Antelope to PATH
+        if: steps.results.outputs.cache-hit != 'true'
         shell: bash
         run: echo "$RUNNER_TEMP/antelope-install/bin" >> "$GITHUB_PATH"
 
       - name: Restore Cargo downloads
+        if: steps.results.outputs.cache-hit != 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -108,6 +130,7 @@ jobs:
       # baseline branch only (the entries are large); pull requests start from its latest.
       - name: Restore Antelope analysis state
         id: state
+        if: steps.results.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
@@ -146,6 +169,7 @@ jobs:
       # the run fails only on findings new since the baseline.
       - name: Run Antelope
         id: antelope
+        if: steps.results.outputs.cache-hit != 'true'
         working-directory: litebox
         shell: bash
         env:
@@ -196,10 +220,27 @@ jobs:
             litebox/target/antelope-state
           key: ${{ steps.state.outputs.cache-primary-key }}
 
+      - name: Keep the results for unchanged code
+        id: keep
+        if: steps.antelope.outcome == 'success'
+        shell: bash
+        run: |
+          mkdir -p litebox/antelope-reuse
+          cp litebox/antelope-results.json litebox/antelope.sarif litebox/antelope.md litebox/antelope-reuse/
+
+      - name: Save the results for unchanged code
+        if: steps.keep.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: litebox/antelope-reuse
+          key: ${{ steps.results.outputs.cache-primary-key }}
+
       # The name and JSON file are what the report-summary workflow and later baselines read.
       # Skipped when Antelope never ran, so an earlier failure is the only one reported.
       - name: Upload Antelope results
-        if: ${{ !cancelled() && steps.antelope.outcome != 'skipped' }}
+        if: >-
+          ${{ !cancelled()
+            && (steps.antelope.outcome != 'skipped' || steps.results.outputs.cache-hit == 'true') }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: antelope-results
@@ -324,6 +365,11 @@ jobs:
           || (vars.ANTELOPE_TRIAGE_FIRST_MAX_ROOTS || '1') }}
       # Finding families triaged, comma-separated; "all" triages every family.
       TRIAGE_FAMILIES: ${{ vars.ANTELOPE_TRIAGE_FAMILIES || 'deadlock' }}
+      # Kinds triaged first, in order: self-deadlock reports are mostly false positives, so the
+      # more precise kinds go first.
+      TRIAGE_KIND_ORDER: >-
+        ${{ vars.ANTELOPE_TRIAGE_KIND_ORDER
+          || 'recursive-read-lock,lock-held-across-wait,order-inversion,self-deadlock' }}
       # Kinds not triaged, comma-separated; "none" triages every kind.
       TRIAGE_EXCLUDE_KINDS: ${{ vars.ANTELOPE_TRIAGE_EXCLUDE_KINDS || 'compound-atomicity' }}
       # Agents run one at a time, a few minutes each; a first run triages up to 12.
@@ -393,6 +439,7 @@ jobs:
             --context "$context"
             --exclude-kinds "${TRIAGE_EXCLUDE_KINDS/#none/}"
             --families "${TRIAGE_FAMILIES/#all/}"
+            --kind-order "$TRIAGE_KIND_ORDER"
             --occurrences "$TRIAGE_OCCURRENCES"
             --github-output "$GITHUB_OUTPUT"
           )
@@ -411,6 +458,7 @@ jobs:
           path: ${{ runner.temp }}/plan
           if-no-files-found: error
           retention-days: 14
+          overwrite: true # a re-run of this job plans again
 
       # The first wave fills every lane; the rest are dispatched only once a batch has come back
       # with verdicts, so a broken agent setup costs one wave. Each finished triage run uploads
@@ -516,6 +564,7 @@ jobs:
           path: ${{ runner.temp }}/triage
           if-no-files-found: error
           retention-days: 90
+          overwrite: true # a re-run's ranking includes the earlier attempt's verdicts
 
       - name: Comment the ranked triage on the pull request
         if: steps.rank.outcome == 'success' && github.event_name == 'pull_request'
@@ -576,4 +625,16 @@ jobs:
         shell: bash
         run: |
           echo "::error::Agent triage produced no verdicts; see the job summary for the first error."
+          exit 1
+
+      # A pull request passes only once every root cause it introduced (of the kinds triaged
+      # here) has a verdict. Each run triages up to ANTELOPE_TRIAGE_MAX_ROOTS more, new ones
+      # first, so pushing again or re-running this job moves it forward.
+      - name: Require a verdict for every new root cause
+        if: github.event_name == 'pull_request' && steps.rank.outputs.untriaged_new != '0'
+        shell: bash
+        env:
+          UNTRIAGED: ${{ steps.rank.outputs.untriaged_new }}
+        run: |
+          echo "::error::$UNTRIAGED root causes new in this pull request are not triaged yet; re-run this job to triage more."
           exit 1

@@ -265,6 +265,31 @@ class TriageTest(unittest.TestCase):
         self.assertIn(">>   2|     let g = self.m.lock();", got["f"])
         self.assertIn(">>   7|     let h = self.m.lock();", got["helper"])
 
+    def test_kind_order_decides_which_roots_go_first(self):
+        fs = [finding("ANT-R-A"), finding("ANT-R-B"),
+              finding("ANT-R-C", kind="recursive-read-lock"),
+              finding("ANT-R-D", kind="recursive-read-lock", state="new")]
+        (self.dir / "report.json").write_text(json.dumps({"findings": fs}))
+        triage.main(["plan", "--report", str(self.dir / "report.json"), "--out", str(self.dir / "plan"),
+                     "--batch-size", "1", "--max-roots", "3",
+                     "--kind-order", "recursive-read-lock,self-deadlock"])
+        p = json.loads((self.dir / "plan" / "plan.json").read_text())
+        self.assertEqual([b["roots"][0] for b in p["batches"]], ["ANT-R-D", "ANT-R-C", "ANT-R-A"],
+                         "new first, then listed kinds in order")
+
+    def test_untriaged_new_roots_are_counted(self):
+        fs = [finding("ANT-R-A", state="new"), finding("ANT-R-B", state="new"), finding("ANT-R-C"),
+              finding("ANT-R-D", kind="dangling-acquire", family="ordering", state="new")]
+        (self.dir / "report.json").write_text(json.dumps({"findings": fs}))
+        triage.main(["plan", "--report", str(self.dir / "report.json"), "--out", str(self.dir / "plan"),
+                     "--batch-size", "1", "--families", "deadlock"])
+        self.run_rank(fs, {"b001": [verdict("ANT-R-A")]})
+        status = json.loads((self.dir / "out" / "status.json").read_text())
+        self.assertEqual((status["untriaged_new"], status["excluded_new"]), (1, 1),
+                         "B is new and untriaged; D is new but of an excluded family")
+        self.assertIn("1 root causes new in this change are not triaged yet",
+                      (self.dir / "out" / "comment.md").read_text())
+
     def test_cap_limits_agents_per_run(self):
         fs = [finding(f"ANT-R-{i}") for i in range(5)]
         p = self.run_plan(fs, max_roots=3)
