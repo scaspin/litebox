@@ -1,0 +1,73 @@
+# Verdict and reason taxonomy for LLM (and human) triage of antelope roots.
+#
+# Every judged root gets exactly one `verdict` and exactly one `reason` that
+# belongs to that verdict. The split is chosen so each FP bucket names who
+# should act on it:
+#
+#   FP_ANTELOPE  the analyzer is wrong about Rust it is expected to model  -> fix antelope
+#   FP_CONTEXT   the analyzer lacks repo-specific facts                    -> write a spec/annotation
+#   BENIGN       the reported pattern really occurs but is harmless       -> refine the rule
+#
+# Derived from: the litebox full-scan triage (livebox/notes/litebox_current_fp_triage.md),
+# the OpenVMM audit (livebox/notes/OpenVMM.md), and the prompts branch
+# (prompts/result-verify.md: TRUE-POSITIVE / FP-CONTEXT / FP-ANTELOPE / UNKNOWN).
+#
+# Change reasons deliberately: verdict files record `taxonomy_version`, and
+# scoring refuses to mix versions. Bump it on any rename or removal.
+
+taxonomy_version = 1
+
+[verdict.TRUE_POSITIVE]
+description = "Source establishes the reported defect and a feasible execution or protocol violation."
+
+[verdict.TRUE_POSITIVE.reasons]
+reachable = "A concrete witness is reachable through the program's real entry points today."
+latent = "The defect is real in the code but not reachable today (e.g. a !Send owner, a disabled feature); it fires if an invariant changes."
+wrong-kind = "A real concurrency defect is present at this site, but antelope's kind/explanation for it is wrong."
+
+[verdict.FP_ANTELOPE]
+description = "Contradicted by source-visible Rust/synchronization semantics antelope is expected to model. Fix the analyzer."
+
+[verdict.FP_ANTELOPE.reasons]
+alias-conflation = "Two distinct runtime objects (locks, atomics, condvars) are treated as one: different instances, receivers rebased onto the wrong root, coarse class/type identity."
+element-identity = "Distinct elements of a collection/map/slab/array are conflated into one resource."
+guard-lifetime = "The guard is already dropped (scope end, temporary, explicit drop, moved out) before the reported acquire/wait."
+infeasible-path = "The reported sequence needs a control-flow path that cannot execute (mutually exclusive branches, known enum variant, early return)."
+mhp-overapprox = "The two sides cannot run concurrently: same thread, joined before, sequential phases visible in code, or one is not a concurrent entry point."
+callgraph-overapprox = "A dyn/fn-pointer/generic call was resolved to a target it can never reach."
+atomic-semantics = "Mis-modeled atomic behavior: RMW/swap/fence/release-sequence already provides the needed order or atomicity."
+lock-semantics = "Mis-modeled lock behavior: reentrant lock, try_lock, read-recursive-safe RwLock, upgradable read, lock released by the callee."
+ownership = "Exclusive ownership (non-Clone token, &mut, consumed value) prevents a second party from reaching the resource."
+other-antelope = "Any other analyzer imprecision; describe it in `summary`."
+
+[verdict.FP_CONTEXT]
+description = "Not a defect because of repository-specific facts outside antelope's model. Fix with a spec/annotation, not analyzer code."
+
+[verdict.FP_CONTEXT.reasons]
+external-serialization = "An outer lock, single dispatcher, or runtime (e.g. one VP thread, one event loop) serializes the paths."
+caller-contract = "A documented API/unsafe contract forbids the concurrent or reentrant use the finding needs."
+lifecycle-phase = "Init/teardown phases that never overlap with steady state (established outside visible spawn/join)."
+config-exclusive = "cfg/feature/platform/build-config make the participating paths mutually exclusive."
+foreign-sync = "Synchronization done by FFI, OS, hardware, or another process that antelope cannot see."
+unmodeled-primitive = "A custom lock/wait/wake primitive antelope did not recognize or mis-specified; needs a lock spec."
+test-only = "Only test/bench/example code participates."
+other-context = "Any other missing context; describe it in `summary`."
+
+[verdict.BENIGN]
+description = "The reported pattern genuinely occurs, but it cannot cause a liveness or safety failure."
+
+[verdict.BENIGN.reasons]
+monotonic-flag = "One-way flag (false->true) or last-writer-wins state where any interleaving is acceptable."
+revalidated = "The observed value is a hint; the consumer re-checks under a lock or retries, so a stale read is harmless."
+idempotent = "Racing parties do the same idempotent work (duplicate init, cache fill with identical value)."
+redundant-ordering = "Ordering is stronger/weaker than needed but publishes no payload (stats counters, unneeded Acquire/Release)."
+bounded-blocking = "Lock held across a bounded, non-dependent operation; can delay but not deadlock or starve indefinitely."
+other-benign = "Any other harmless occurrence; describe it in `summary`."
+
+[verdict.UNKNOWN]
+description = "Available source does not decide it after a genuine search. Never a substitute for analysis."
+
+[verdict.UNKNOWN.reasons]
+missing-source = "Needed code is unavailable (generated, out-of-tree, binary dependency)."
+needs-runtime = "Depends on runtime facts (thread counts, scheduling, external input) the source does not fix."
+too-large = "Proof requires more call-graph exploration than the budget allowed; say what remains."
