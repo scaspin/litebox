@@ -431,12 +431,16 @@ jobs:
           read -r -a lanes <<< "$(jq -r 'map(tostring) | join(" ")' <<< "$LANES")"
           # The model is the triage workflow's default (pinned there).
           since=()
+          # The agent gets its root and that root's code in its prompt (the `context` input), so
+          # it needs no tools but one to write its verdict. Dispatch inputs are capped near 64 KB.
           dispatch() {
             since[$1]="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            dir="$RUNNER_TEMP/plan/batches/${batches[$1]}"
+            context="$({ cat "$dir/guide.md" "$dir"/root-*.md 2>/dev/null || true; } | head -c 60000)"
             gh workflow run antelope-triage.lock.yml -R "$GITHUB_REPOSITORY" --ref "$REF" \
               -f antelope_run="$GITHUB_RUN_ID" -f batch="${batches[$1]}" \
-              -f lane="${lanes[$1]}" -f sha="$SHA"
-            echo "Dispatched ${batches[$1]} (lane ${lanes[$1]})."
+              -f lane="${lanes[$1]}" -f sha="$SHA" -f context="$context"
+            echo "Dispatched ${batches[$1]} (lane ${lanes[$1]}, ${#context} bytes of context)."
           }
           index() { echo $(( 10#${1#b} - 1 )); }
           next=0

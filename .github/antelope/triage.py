@@ -275,7 +275,7 @@ def root_markdown(r: dict, n: int, total: int) -> str:
         out += [f"## {s['file']}: fn {s['function']} (lines {s['lines']})", "", "```rust",
                 s["code"], "```", ""]
     if not r.get("source"):
-        out += ["(No source excerpt: search the tree for the operations above.)", ""]
+        out += ["(No source excerpt: judge from the findings above, or answer UNKNOWN.)", ""]
     return "\n".join(out)
 
 
