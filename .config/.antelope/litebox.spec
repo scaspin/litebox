@@ -17,6 +17,11 @@ wait          ::RawMutex*::block_or_timeout
 notify_one    ::RawMutex*::wake_one
 notify_all    ::RawMutex*::wake_all
 
+# Observers run under their subject's `observers` lock and never reach that subject again: an
+# epoll's ready list only notifies that epoll's waiters, since polling an epoll from another
+# epoll is unimplemented. Remove this if nested epoll is added.
+reentry_free  ::Subject*::notify_observers    self.observers
+
 annotate      ::WaitStateInner*::wake          define_lock WAITER = self.condvar
 annotate      ::WaitStateInner*::wake          foreign wake, on = self.condvar
 annotate      ::ThreadHandle*::interrupt       define_lock WAITER = self.waker.0.condvar

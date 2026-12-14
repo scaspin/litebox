@@ -357,13 +357,9 @@ jobs:
       TRIAGE_OCCURRENCES: ${{ vars.ANTELOPE_TRIAGE_OCCURRENCES || '2' }}
       # At most this many triage agents run at once (concurrency lanes in antelope-triage.md).
       TRIAGE_LANES: ${{ vars.ANTELOPE_TRIAGE_LANES || '1' }}
-      # Roots judged per run, one agent each; the rest wait for later runs (new and severe
-      # ones go first) and are listed as not triaged yet. A first run (no earlier report to
-      # compare with) may get a larger allowance.
-      TRIAGE_MAX_ROOTS: >-
-        ${{ needs.analyze.outputs.baseline == 'true'
-          && (vars.ANTELOPE_TRIAGE_MAX_ROOTS || '1')
-          || (vars.ANTELOPE_TRIAGE_FIRST_MAX_ROOTS || '1') }}
+      # How many roots are judged per run is set in .github/antelope/config.toml; a first run
+      # (no earlier report to compare with) has its own limit there.
+      TRIAGE_LIMIT: ${{ needs.analyze.outputs.baseline == 'true' && 'max_roots' || 'first_max_roots' }}
       # Finding families triaged, comma-separated; "all" triages every family.
       TRIAGE_FAMILIES: ${{ vars.ANTELOPE_TRIAGE_FAMILIES || 'deadlock' }}
       # Kinds triaged first, in order: self-deadlock reports are mostly false positives, so the
@@ -442,6 +438,9 @@ jobs:
         run: |
           context="$(jq -nc --arg run "$GITHUB_RUN_ID" --arg sha "$SHA" --arg pr "$PR" \
             '{run: $run, sha: $sha, pr: $pr}')"
+          max_roots="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))[sys.argv[2]])' \
+            litebox/.github/antelope/config.toml "$TRIAGE_LIMIT")"
+          echo "Triaging at most $max_roots root causes ($TRIAGE_LIMIT)."
           args=(
             plan
             --report "$RUNNER_TEMP/report/antelope-results.json"
@@ -449,7 +448,7 @@ jobs:
             --source head
             --batch-size "$TRIAGE_BATCH_SIZE"
             --lanes "$TRIAGE_LANES"
-            --max-roots "$TRIAGE_MAX_ROOTS"
+            --max-roots "$max_roots"
             --context "$context"
             --exclude-kinds "${TRIAGE_EXCLUDE_KINDS/#none/}"
             --families "${TRIAGE_FAMILIES/#all/}"
@@ -652,7 +651,7 @@ jobs:
           exit 1
 
       # A pull request passes only once every root cause it introduced (of the kinds triaged
-      # here) has a verdict. Each run triages up to ANTELOPE_TRIAGE_MAX_ROOTS more, new ones
+      # here) has a verdict. Each run triages up to max_roots more, new ones
       # first, so pushing again or re-running this job moves it forward.
       - name: Require a verdict for every new root cause
         if: github.event_name == 'pull_request' && steps.rank.outputs.untriaged_new != '0'

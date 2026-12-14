@@ -36,7 +36,7 @@ infeasible-path = "The reported sequence needs a control-flow path that cannot e
 mhp-overapprox = "The two sides cannot run concurrently: same thread, joined before, sequential phases visible in code, or one is not a concurrent entry point."
 callgraph-overapprox = "A dyn/fn-pointer/generic call was resolved to a target it can never reach."
 atomic-semantics = "Mis-modeled atomic behavior: RMW/swap/fence/release-sequence already provides the needed order or atomicity."
-lock-semantics = "Mis-modeled lock behavior: reentrant lock, try_lock, read-recursive-safe RwLock, upgradable read, lock released by the callee."
+lock-semantics = "Mis-modeled lock: reentrant, try_lock, upgradable read, released by the callee, recursive reads of `spin::RwLock` (not litebox's or std's)."
 ownership = "Exclusive ownership (non-Clone token, &mut, consumed value) prevents a second party from reaching the resource."
 other-antelope = "Any other analyzer imprecision; describe it in `summary`."
 
