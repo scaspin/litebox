@@ -42,11 +42,26 @@ jobs:
           path: litebox
           persist-credentials: false
 
-      # The Antelope commit is pinned in the repository, so bumping it is a reviewed change.
-      - name: Read pinned Antelope revision
+      # antelope-rev holds a commit, so bumping it is a reviewed change, or a branch name to
+      # follow its latest commit. Either way the rest of the run uses one exact commit, which
+      # the caches below are keyed by.
+      - name: Read the Antelope revision
         id: pin
         shell: bash
-        run: echo "rev=$(tr -d '[:space:]' < litebox/.config/.antelope/antelope-rev)" >> "$GITHUB_OUTPUT"
+        env:
+          GH_TOKEN: ${{ secrets.ANTELOPE_TOKEN }}
+          TARGET: ${{ github.base_ref || github.ref_name }}
+        run: |
+          ref="$(tr -d '[:space:]' < litebox/.config/.antelope/antelope-rev)"
+          rev="$ref"
+          if ! [[ "$ref" =~ ^[0-9a-f]{40}$ ]]; then
+            rev="$(gh api "repos/scaspin/antelope/commits/$ref" --jq .sha)"
+            echo "::notice::Using Antelope $rev (latest of $ref)."
+            if [ "$TARGET" = "$BASELINE_BRANCH" ]; then
+              echo "::warning::antelope-rev follows '$ref': an Antelope change can fail unrelated LiteBox pull requests. Pin a commit on $BASELINE_BRANCH."
+            fi
+          fi
+          echo "rev=$rev" >> "$GITHUB_OUTPUT"
 
       # Results are reused when nothing analyzed changed: the same Antelope revision and the same
       # LiteBox files outside .github/ (a push that only edits workflows does not re-analyze).
@@ -357,18 +372,14 @@ jobs:
       TRIAGE_OCCURRENCES: ${{ vars.ANTELOPE_TRIAGE_OCCURRENCES || '2' }}
       # At most this many triage agents run at once (concurrency lanes in antelope-triage.md).
       TRIAGE_LANES: ${{ vars.ANTELOPE_TRIAGE_LANES || '1' }}
-      # How many roots are judged per run is set in .github/antelope/config.toml; a first run
-      # (no earlier report to compare with) has its own limit there.
+      # Which roots are judged, and how many per run, is set in .github/antelope/config.toml; a
+      # first run (no earlier report to compare with) has its own limit there.
       TRIAGE_LIMIT: ${{ needs.analyze.outputs.baseline == 'true' && 'max_roots' || 'first_max_roots' }}
-      # Finding families triaged, comma-separated; "all" triages every family.
-      TRIAGE_FAMILIES: ${{ vars.ANTELOPE_TRIAGE_FAMILIES || 'deadlock' }}
       # Kinds triaged first, in order: self-deadlock reports are mostly false positives, so the
       # more precise kinds go first.
       TRIAGE_KIND_ORDER: >-
         ${{ vars.ANTELOPE_TRIAGE_KIND_ORDER
           || 'recursive-read-lock,lock-held-across-wait,order-inversion,self-deadlock' }}
-      # Kinds not triaged, comma-separated; "none" triages every kind.
-      TRIAGE_EXCLUDE_KINDS: ${{ vars.ANTELOPE_TRIAGE_EXCLUDE_KINDS || 'compound-atomicity' }}
       # Agents run one at a time, a few minutes each; a first run triages up to 12.
       TRIAGE_WAIT_MINUTES: 100
 
@@ -428,6 +439,41 @@ jobs:
           done
           echo "Found $(wc -l < "$RUNNER_TEMP/caches.txt" 2>/dev/null || echo 0) cached verdict sets."
 
+      # Agents outlive the run that dispatched them when it is cancelled or stops waiting. Each
+      # still uploads its verdict, so take those of recent runs that no ranking included.
+      - name: Recover verdicts earlier runs left behind
+        if: steps.report.outcome == 'success'
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          touch "$RUNNER_TEMP/caches.txt"
+          api="repos/$GITHUB_REPOSITORY/actions/artifacts"
+          fetch() { # artifact id, directory
+            mkdir -p "$2"
+            gh api "$api/$1/zip" > "$RUNNER_TEMP/r.zip" && unzip -o -q "$RUNNER_TEMP/r.zip" -d "$2"
+          }
+          gh api "$api?name=antelope-triage-plan&per_page=5" \
+            --jq '.artifacts[] | select(.expired | not) | "\(.id) \(.workflow_run.id)"' > "$RUNNER_TEMP/plans.txt"
+          while read -r id run; do
+            dir="$RUNNER_TEMP/recover/$run"
+            fetch "$id" "$dir/plan" || continue
+            caches=()
+            while read -r cache; do caches+=(--cache "$cache"); done < "$RUNNER_TEMP/caches.txt"
+            recover=(python3 litebox/.github/antelope/triage.py recover --plan "$dir/plan/plan.json" "${caches[@]}")
+            missing="$("${recover[@]}")" || continue
+            for b in $missing; do
+              vid="$(gh api "$api?name=antelope-triage-$run-$b" \
+                --jq '[.artifacts[] | select(.expired | not)][0].id // empty')" || continue
+              [ -z "$vid" ] || fetch "$vid" "$dir/verdicts/$b" || true
+            done
+            if [ -d "$dir/verdicts" ] \
+                && "${recover[@]}" --verdicts "$dir/verdicts" --out "$dir/cache.json"; then
+              echo "$dir/cache.json" >> "$RUNNER_TEMP/caches.txt"
+            fi
+          done < "$RUNNER_TEMP/plans.txt"
+
       - name: Plan triage batches
         id: plan
         if: steps.report.outcome == 'success'
@@ -438,8 +484,14 @@ jobs:
         run: |
           context="$(jq -nc --arg run "$GITHUB_RUN_ID" --arg sha "$SHA" --arg pr "$PR" \
             '{run: $run, sha: $sha, pr: $pr}')"
-          max_roots="$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))[sys.argv[2]])' \
-            litebox/.github/antelope/config.toml "$TRIAGE_LIMIT")"
+          setting() {
+            python3 -c 'import sys, tomllib
+          v = tomllib.load(open(sys.argv[1], "rb"))[sys.argv[2]]
+          print(",".join(v) if isinstance(v, list) else v)' litebox/.github/antelope/config.toml "$1"
+          }
+          max_roots="$(setting "$TRIAGE_LIMIT")"
+          families="$(setting families)"
+          exclude_kinds="$(setting exclude_kinds)"
           echo "Triaging at most $max_roots root causes ($TRIAGE_LIMIT)."
           args=(
             plan
@@ -450,8 +502,8 @@ jobs:
             --lanes "$TRIAGE_LANES"
             --max-roots "$max_roots"
             --context "$context"
-            --exclude-kinds "${TRIAGE_EXCLUDE_KINDS/#none/}"
-            --families "${TRIAGE_FAMILIES/#all/}"
+            --exclude-kinds "$exclude_kinds"
+            --families "$families"
             --kind-order "$TRIAGE_KIND_ORDER"
             --occurrences "$TRIAGE_OCCURRENCES"
             --github-output "$GITHUB_OUTPUT"
@@ -498,19 +550,30 @@ jobs:
             since[$1]="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
             dir="$RUNNER_TEMP/plan/batches/${batches[$1]}"
             context="$({ cat "$dir/guide.md" "$dir"/root-*.md 2>/dev/null || true; } | head -c 60000)"
-            gh workflow run antelope-triage.lock.yml -R "$GITHUB_REPOSITORY" --ref "$REF" \
-              -f antelope_run="$GITHUB_RUN_ID" -f batch="${batches[$1]}" \
-              -f lane="${lanes[$1]}" -f sha="$SHA" -f context="$context"
+            # One that cannot start must not lose the verdicts of those that did.
+            if ! gh workflow run antelope-triage.lock.yml -R "$GITHUB_REPOSITORY" --ref "$REF" \
+                -f antelope_run="$GITHUB_RUN_ID" -f batch="${batches[$1]}" \
+                -f lane="${lanes[$1]}" -f sha="$SHA" -f context="$context"; then
+              echo "::warning::Could not dispatch ${batches[$1]}."
+              return 1
+            fi
             echo "Dispatched ${batches[$1]} (lane ${lanes[$1]}, ${#context} bytes of context)."
           }
+          # Triage runs of this job that have not finished (unknown counts as some).
+          active() {
+            gh api "repos/$GITHUB_REPOSITORY/actions/workflows/antelope-triage.lock.yml/runs?event=workflow_dispatch&created=%3E%3D$started&per_page=100" \
+              --jq '[.workflow_runs[] | select(.status != "completed")] | length' || echo unknown
+          }
+          started="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
           index() { echo $(( 10#${1#b} - 1 )); }
           next=0
+          pending=()
           while [ "$next" -lt "${#batches[@]}" ] && [ "$next" -lt "$TRIAGE_LANES" ]; do
-            dispatch "$next"
+            if dispatch "$next"; then pending+=("${batches[$next]}"); fi
             next=$((next + 1))
           done
-          pending=("${batches[@]:0:$next}")
           proven=false
+          idle=0
           deadline=$(( $(date +%s) + TRIAGE_WAIT_MINUTES * 60 ))
           while [ "${#pending[@]}" -gt 0 ] && [ "$(date +%s)" -lt "$deadline" ]; do
             still=()
@@ -537,8 +600,7 @@ jobs:
                 if [ "$proven" = false ]; then
                   proven=true
                   while [ "$next" -lt "${#batches[@]}" ]; do
-                    dispatch "$next"
-                    still+=("${batches[$next]}")
+                    if dispatch "$next"; then still+=("${batches[$next]}"); fi
                     next=$((next + 1))
                   done
                 fi
@@ -553,16 +615,26 @@ jobs:
               break
             fi
             if [ "${#pending[@]}" -gt 0 ]; then
+              # An agent skipped by the daily credit limit leaves no artifact: once no triage run
+              # is left (for a minute, as new runs and artifacts take a moment to be listed),
+              # nothing more will come.
+              if [ "$(active)" = 0 ]; then idle=$((idle + 1)); else idle=0; fi
+              if [ "$idle" -ge 4 ]; then
+                echo "::warning::Every triage run has finished; not waiting for those without a result."
+                break
+              fi
               sleep 20
             fi
           done
           if [ "${#pending[@]}" -gt 0 ]; then
-            echo "::warning::No verdicts by the deadline for: ${pending[*]}"
+            echo "::warning::No verdicts for: ${pending[*]}. A later run picks up any that still arrive."
           fi
 
+      # Ranking uses no agent, so whatever verdicts came back are ranked and kept, even when the
+      # credits ran out, the step above failed, or a newer push cancelled this run.
       - name: Rank by urgency
         id: rank
-        if: steps.plan.outcome == 'success'
+        if: ${{ always() && steps.plan.outcome == 'success' }}
         shell: bash
         run: |
           python3 litebox/.github/antelope/triage.py rank \
@@ -577,7 +649,7 @@ jobs:
           cp "$RUNNER_TEMP/triage/cache.json" "$RUNNER_TEMP/verdict-cache/cache.json"
 
       - name: Save the verdicts for later runs
-        if: steps.rank.outcome == 'success'
+        if: ${{ always() && steps.rank.outcome == 'success' }}
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/verdict-cache
@@ -585,7 +657,7 @@ jobs:
 
       # The ranked list, and the verdict cache later runs reuse.
       - name: Upload the ranked triage
-        if: steps.rank.outcome == 'success'
+        if: ${{ always() && steps.rank.outcome == 'success' }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: antelope-triage
@@ -595,7 +667,7 @@ jobs:
           overwrite: true # a re-run's ranking includes the earlier attempt's verdicts
 
       - name: Comment the ranked triage on the pull request
-        if: steps.rank.outcome == 'success' && github.event_name == 'pull_request'
+        if: ${{ !cancelled() && steps.rank.outcome == 'success' && github.event_name == 'pull_request' }}
         continue-on-error: true
         shell: bash
         env:
@@ -616,7 +688,7 @@ jobs:
       # True positives in files this pull request changes get a review comment on the code: on
       # the cited line when the diff has it, else on the nearest changed line, else on the file.
       - name: Comment true positives on the changed code
-        if: steps.rank.outcome == 'success' && github.event_name == 'pull_request'
+        if: ${{ !cancelled() && steps.rank.outcome == 'success' && github.event_name == 'pull_request' }}
         continue-on-error: true
         shell: bash
         env:
@@ -649,7 +721,7 @@ jobs:
 
       # After the page and comment are published, so the failure is visible on both.
       - name: Fail when no agent returned verdicts
-        if: steps.rank.outputs.failed == 'true'
+        if: ${{ !cancelled() && steps.rank.outputs.failed == 'true' }}
         shell: bash
         run: |
           echo "::error::Agent triage produced no verdicts; see the job summary for the first error."
@@ -659,7 +731,7 @@ jobs:
       # here) has a verdict. Each run triages up to max_roots more, new ones
       # first, so pushing again or re-running this job moves it forward.
       - name: Require a verdict for every new root cause
-        if: github.event_name == 'pull_request' && steps.rank.outputs.untriaged_new != '0'
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && steps.rank.outcome == 'success' && steps.rank.outputs.untriaged_new != '0' }}
         shell: bash
         env:
           UNTRIAGED: ${{ steps.rank.outputs.untriaged_new }}

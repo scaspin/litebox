@@ -1,5 +1,7 @@
 """Tests for triage.py: python3 -m unittest discover -s .github/antelope"""
 
+import contextlib
+import io
 import json
 import pathlib
 import tempfile
@@ -289,6 +291,72 @@ class TriageTest(unittest.TestCase):
                          "B is new and untriaged; D is new but of an excluded family")
         self.assertIn("1 root causes new in this change are not triaged yet",
                       (self.dir / "out" / "comment.md").read_text())
+
+    def plan_with_source(self, f, code):
+        src = self.dir / "src"
+        (src / "src").mkdir(parents=True)
+        (src / "src" / "a.rs").write_text(code)
+        (self.dir / "report.json").write_text(json.dumps({"findings": [f]}))
+        triage.main(["plan", "--report", str(self.dir / "report.json"), "--out", str(self.dir / "plan"),
+                     "--source", str(src)])
+        return json.loads((self.dir / "plan" / "batches" / "b001.json").read_text())["roots"][0]["source"]
+
+    def test_an_atomic_is_shown_with_its_other_accesses(self):
+        f = finding("ANT-R-A", kind="dangling-acquire", family="ordering")
+        f["detail"] = "k::Entry::done"
+        f["locations"][0]["at"]["line"] = 2
+        source = self.plan_with_source(
+            f, "fn wait(&self) {\n    self.done.load(Acquire);\n}\n\n"
+               "fn wake(&self) {\n    self.done\n        .store(true, Relaxed);\n}\n\n"
+               "fn unrelated(&self) {\n    self.done();\n}\n")
+        self.assertEqual([s["function"] for s in source], ["wait", "wake"])
+        self.assertIn(">>   6|     self.done", source[1]["code"])
+
+    def test_a_split_shows_the_splitting_function_first(self):
+        f = finding("ANT-R-A", kind="compound-atomicity", family="atomicity")
+        f["detail"], f["location"] = "self.map", "k::open ∥ k::put"
+        at = lambda line: {"file": "src/a.rs", "line": line, "col": 1}
+        f["locations"] = [
+            {"role": "acquire", "function": "k::has", "step": "k::open", "at": at(2), "via": [at(10)]},
+            {"role": "acquire", "function": "k::put", "step": "k::open", "at": at(6), "via": [at(11)]}]
+        source = self.plan_with_source(
+            f, "fn has(&self) {\n    self.map.lock().read();\n}\n\n"
+               "fn put(&self) {\n    self.map.lock().write();\n}\n\n"
+               "fn open(&self) {\n    if !self.has() {\n        self.put();\n    }\n}\n")
+        self.assertEqual(source[0]["function"], "open")
+        self.assertIn(">>  10|", source[0]["code"])
+        self.assertIn(">>  11|", source[0]["code"])
+
+    def test_verdicts_of_an_unranked_run_are_recovered(self):
+        fs = [finding("ANT-R-A"), finding("ANT-R-B"), finding("ANT-R-C")]
+        self.run_plan(fs, batch_size=1)
+        old_plan = str(self.dir / "plan" / "plan.json")
+        for batch, vs in {"b001": [verdict("ANT-R-A")], "b002": []}.items():
+            d = self.dir / "late" / batch
+            d.mkdir(parents=True)
+            (d / "verdicts.json").write_text(json.dumps({"verdicts": vs}))
+        cache = self.dir / "recovered.json"
+        triage.main(["recover", "--plan", old_plan, "--verdicts", str(self.dir / "late"),
+                     "--out", str(cache)])
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            triage.main(["recover", "--plan", old_plan, "--cache", str(cache)])
+        self.assertEqual(out.getvalue().split(), ["b002", "b003"], "what is known is not looked up again")
+        changed = [finding("ANT-R-A"), finding("ANT-R-B"), finding("ANT-R-C")]
+        again = self.run_plan(changed, cache=json.loads(cache.read_text()), batch_size=1)
+        self.assertEqual([r for b in again["batches"] for r in b["roots"]], ["ANT-R-B", "ANT-R-C"])
+
+    def test_partial_triage_is_ranked_and_kept(self):
+        fs = [finding("ANT-R-A"), finding("ANT-R-B"), finding("ANT-R-C")]
+        self.run_plan(fs, batch_size=1)
+        self.run_rank(fs, {"b001": {"verdicts": [verdict("ANT-R-A")]},
+                           "b002": {"verdicts": [], "error": "quota exceeded"}})
+        out = self.dir / "out"
+        self.assertEqual(len(json.loads((out / "cache.json").read_text())["verdicts"]), 1)
+        self.assertFalse(json.loads((out / "status.json").read_text())["failed"])
+        summary = (out / "summary.md").read_text()
+        self.assertIn("1 of 3 agents returned a verdict", summary)
+        self.assertIn("quota exceeded", summary)
 
     def test_rows_link_to_the_code(self):
         fs = [finding("ANT-R-A")]

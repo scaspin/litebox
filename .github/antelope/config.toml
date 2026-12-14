@@ -1,9 +1,15 @@
 # Triage settings read by .github/workflows/antelope.yml.
 
+# Finding families triaged; an empty list triages every family.
+families = ["deadlock", "ordering", "wakeup"]
+
+# Kinds not triaged whatever their family. Their roots are still listed in the report.
+exclude_kinds = ["compound-atomicity"]
+
 # Root causes judged per run, one agent each (about 1.5 minutes and 1.4 AI credits). New ones go
 # first; the rest are listed as not triaged yet and wait for later runs. A run waits at most
 # TRIAGE_WAIT_MINUTES (antelope.yml) for its agents, which fits about 60.
-max_roots = 21
+max_roots = 28
 
 # The same limit for a first run, when there is no earlier report to compare with.
 first_max_roots = 1

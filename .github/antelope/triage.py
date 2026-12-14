@@ -180,6 +180,11 @@ HELD_OPS = re.compile(r"\.(lock|read|write|try_\w+)\s*\(|\b(read|write|pread|pwr
                       r"\b\w*(mmap|mprotect|munmap)\w*\s*\(")
 
 
+# Families about one atomic: what counts is every access to it, not what runs under a lock.
+ATOMIC_FAMILIES = ("ordering", "seqcst", "handshake")
+ATOMIC_OPS = r"load|store|swap|fetch_\w+|compare_exchange\w*|get_mut"
+
+
 def excerpt(lines: list[str], span: tuple[int, int], marked: set[int],
             held: set[int] = frozenset()) -> list[str]:
     """Numbered lines of a function; long ones cut to the signature and the marked regions.
@@ -203,21 +208,34 @@ def excerpt(lines: list[str], span: tuple[int, int], marked: set[int],
 
 def code_context(findings: list[dict], tree: SourceTree, occurrences: int) -> list[dict]:
     """The source an agent needs to judge a root, so it need not search: each cited site's
-    enclosing function, then the functions that acquire the reported lock field. Lines that
-    touch the field are marked `>>`; long functions are cut to the parts around them."""
-    field = (findings[0].get("detail") or "").split(" ")[0].rsplit(".", 1)[-1]
+    enclosing function, then the functions that acquire the reported lock field, or for an
+    atomic, that access it. Lines that touch the field are marked `>>`; long functions are cut
+    to the parts around them."""
+    atomic = findings[0].get("family") in ATOMIC_FAMILIES
+    split = findings[0].get("kind") == "compound-atomicity"
+    field = re.split(r"\.|::", (findings[0].get("detail") or "").split(" ")[0])[-1]
     if not re.fullmatch(r"[A-Za-z_]\w*", field):
         field = ""
     uses = re.compile(rf"\b{field}\b") if field else None
-    acquires = re.compile(rf"\b{field}\s*\.\s*(lock|read|write|try_\w+)\s*\(") if field else None
+    ops = ATOMIC_OPS if atomic else r"lock|read|write|try_\w+"
+    acquires = re.compile(rf"\b{field}\s*\.\s*({ops})\s*\(") if field else None
     cited = [(loc["at"]["file"], loc["at"]["line"], loc.get("resolution"))
              for f in findings[:occurrences] for loc in f.get("locations", [])[:MAX_SITES]
              if (loc.get("at") or {}).get("file") and loc["at"].get("line")]
+    if split:
+        # The two critical sections meet in the splitting function, often as calls.
+        cited = [(v["file"], v["line"], "exact") for f in findings[:occurrences]
+                 for loc in f.get("locations", []) for v in loc.get("via", [])[:1]
+                 if loc.get("step") == f["location"].split(" ∥ ")[0]] + cited
     sites = [(file, line, res != "function") for file, line, res in cited]
     if acquires:
         files = sorted(tree.rust_files(), key=lambda p: p not in {c[0] for c in cited})
         for rel in files:
-            for n, text in enumerate(tree.lines(rel) or [], 1):
+            lines = tree.lines(rel) or []
+            for n, text in enumerate(lines, 1):
+                if atomic and n < len(lines):
+                    # `self.ready` and its `.store(...)` are often on separate lines.
+                    text += lines[n].strip() if lines[n].lstrip().startswith(".") else ""
                 if acquires.search(text):
                     sites.append((rel, n, True))
     spans, budget, out, candidates = set(), CODE_BYTES_PER_ROOT, [], []
@@ -231,13 +249,19 @@ def code_context(findings: list[dict], tree: SourceTree, occurrences: int) -> li
             continue  # a unit test exercises the lock; it does not decide the verdict
         marked = {n for n in range(span[0], span[1] + 1) if uses and uses.search(lines[n - 1])}
         marked |= {line} if exact else set()
+        if split:
+            marked |= {n for file, n, _ in cited if file == rel and span[0] <= n <= span[1]}
         taken = [n for n in marked if acquires and acquires.search(lines[n - 1])]
+        if atomic:
+            taken = []  # an atomic access holds nothing
         held = sorted(n for n in range(min(taken) + 1, span[1] + 1)
                       if n not in marked and HELD_OPS.search(lines[n - 1]))[:MAX_HELD] if taken else []
         name = re.search(r"\bfn\s+(\w+)", lines[span[0] - 1])
         # What decides most verdicts first: the lock taken with work done under it, then
         # the lock taken or touched, then the cited functions.
         rank = 0 if held else 1 if taken else 2 if marked else 3
+        if split and any(file == rel and span[0] <= n <= span[1] for file, n, _ in cited):
+            rank = -1  # the split itself decides, not other users of the lock
         candidates.append((rank, len(candidates), {
             "file": rel, "function": name.group(1) if name else "",
             "lines": f"{span[0]}-{span[1]}",
@@ -404,6 +428,8 @@ def plan(args) -> int:
     (out / "plan.json").write_text(json.dumps({
         "prompt_version": pv,
         "batches": batches,
+        # What each planned root is cached under, so `recover` can file late verdicts.
+        "keys": {r["root_id"]: cache_key(r["root_id"], roots[r["root_id"]], pv) for r in pending},
         "cached": cached,
         "skipped": skipped,
         "excluded": excluded,
@@ -418,6 +444,35 @@ def plan(args) -> int:
             gh.write(f"batches={json.dumps([b['batch'] for b in batches])}\n")
             gh.write(f"lanes={json.dumps([b['lane'] for b in batches])}\n")
             gh.write(f"count={len(batches)}\n")
+    return 0
+
+
+# ---------------------------------------------------------------- recover
+
+
+def recover(args) -> int:
+    """Verdicts an earlier run paid for but never ranked. Without --out, print its batches that
+    still lack one in the given caches; with it, write those found in --verdicts as a cache."""
+    plan_ = load_json(args.plan)
+    pv, keys = plan_["prompt_version"], plan_.get("keys", {})
+    # Verdicts reached under other instructions are not reused.
+    known = merged_cache(args.cache, pv)
+    missing = [b for b in plan_["batches"] if pv == prompt_version()
+               and any(r in keys and keys[r] not in known for r in b["roots"])]
+    if not args.out:
+        print(" ".join(b["batch"] for b in missing))
+        return 0
+    rbv, found = reasons_by_verdict(taxonomy()), {}
+    for b in missing:
+        try:
+            raw = load_json(pathlib.Path(args.verdicts) / b["batch"] / "verdicts.json")
+        except (OSError, json.JSONDecodeError):
+            continue
+        kept, _ = valid_verdicts(raw, set(b["roots"]), rbv)
+        found.update({keys[r]: v for r, v in kept.items() if r in keys and keys[r] not in known})
+    pathlib.Path(args.out).write_text(
+        json.dumps({"prompt_version": pv, "verdicts": found}, indent=1, ensure_ascii=False))
+    print(f"recovered {len(found)} verdicts an earlier run did not rank")
     return 0
 
 
@@ -487,8 +542,8 @@ TIERS = [
     ("pending", "Not triaged yet",
      "No verdict yet: over this run's cap, or its agent failed. Later runs pick these up."),
     ("excluded", "Excluded from triage",
-     "Families and kinds this repository does not triage yet (ANTELOPE_TRIAGE_FAMILIES, "
-     "ANTELOPE_TRIAGE_EXCLUDE_KINDS)."),
+     "Families and kinds this repository does not triage yet (families and exclude_kinds in "
+     ".github/antelope/config.toml)."),
 ]
 # Roots without a verdict have nothing to rank by; they are listed apart, collapsed.
 UNRANKED = ("pending", "excluded")
@@ -629,6 +684,13 @@ def render(ranked: list[dict], problems: list[str], plan_: dict, status: dict,
         out.append(
             f"> [!CAUTION]\n> **Agent triage failed**: none of the {status['batches']} batches "
             "returned verdicts, so this ranking only reflects cached verdicts."
+            + (f"\n> First agent error: `{md(status['first_error'], 300)}`" if status["first_error"] else "")
+            + "\n")
+    elif status["batches_with_verdicts"] < status["batches"]:
+        out.append(
+            f"> [!WARNING]\n> **Partial triage**: {status['batches_with_verdicts']} of "
+            f"{status['batches']} agents returned a verdict. Those are ranked below and kept; the "
+            "rest are tried again in the next run."
             + (f"\n> First agent error: `{md(status['first_error'], 300)}`" if status["first_error"] else "")
             + "\n")
     out.append(
@@ -901,6 +963,12 @@ def main(argv=None) -> int:
     pl.add_argument("--context", type=json.loads, default={},
                     help="JSON passed through to the ranker (run id, sha, PR number)")
     pl.add_argument("--github-output")
+    rc = sub.add_parser("recover", help="verdicts an earlier run never ranked")
+    rc.add_argument("--plan", required=True, help="that run's plan.json")
+    rc.add_argument("--cache", action="append", default=[])
+    rc.add_argument("--verdicts", help="directory of <batch>/verdicts.json")
+    rc.add_argument("--out", help="cache to write; without it, print the batches to look for")
+
     rk = sub.add_parser("rank")
     rk.add_argument("--report", required=True)
     rk.add_argument("--plan", required=True)
@@ -922,7 +990,7 @@ def main(argv=None) -> int:
     rk.add_argument("--not-dispatched", metavar="REASON",
                     help="why no agents were dispatched, shown as the triage error")
     args = p.parse_args(argv)
-    return {"plan": plan, "rank": rank, "review": review}[args.cmd](args)
+    return {"plan": plan, "recover": recover, "rank": rank, "review": review}[args.cmd](args)
 
 
 if __name__ == "__main__":
