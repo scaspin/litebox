@@ -518,14 +518,19 @@ jobs:
               i="$(index "$b")"
               # Only a result of this batch's latest dispatch counts.
               id="$(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=antelope-triage-$GITHUB_RUN_ID-$b" \
-                --jq "[.artifacts[] | select(.created_at >= \"${since[$i]}\")][0].id // empty")"
+                --jq "[.artifacts[] | select(.created_at >= \"${since[$i]}\")][0].id // empty")" || id=""
               if [ -z "$id" ]; then
                 still+=("$b")
                 continue
               fi
               mkdir -p "$RUNNER_TEMP/verdicts/$b"
-              gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/v.zip"
-              unzip -o -q "$RUNNER_TEMP/v.zip" -d "$RUNNER_TEMP/verdicts/$b"
+              # An artifact is listed moments before it can be downloaded: ask again next round.
+              if ! gh api "repos/$GITHUB_REPOSITORY/actions/artifacts/$id/zip" > "$RUNNER_TEMP/v.zip" \
+                  || ! unzip -o -q "$RUNNER_TEMP/v.zip" -d "$RUNNER_TEMP/verdicts/$b"; then
+                echo "Could not download $b yet; trying again."
+                still+=("$b")
+                continue
+              fi
               file="$RUNNER_TEMP/verdicts/$b/verdicts.json"
               if jq -e '(.verdicts | length) > 0' "$file" > /dev/null 2>&1; then
                 echo "Received $b."

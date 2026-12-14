@@ -17,6 +17,22 @@ wait          ::RawMutex*::block_or_timeout
 notify_one    ::RawMutex*::wake_one
 notify_all    ::RawMutex*::wake_all
 
+# A descriptor typed by a subsystem only reaches that subsystem's entries: a `TypedFd<S>` is
+# built only beside an `S` entry, or from a raw integer after a subsystem check, and `iter`
+# checks the subsystem before locking. Listed by name: `with_entry_mut_via_internal_fd` locks
+# an entry before checking its subsystem, so it is not partitioned.
+partition     fd::Descriptors*::with_entry Subsystem
+partition     fd::Descriptors*::with_entry_mut Subsystem
+partition     fd::Descriptors*::get_entry Subsystem
+partition     fd::Descriptors*::get_entry_mut Subsystem
+partition     fd::Descriptors*::iter Subsystem
+partition     fd::Descriptors*::iter_mut Subsystem
+partition     fd::Descriptors*::with_metadata Subsystem
+partition     fd::Descriptors*::with_metadata_mut Subsystem
+partition     fd::Descriptors*::set_entry_metadata Subsystem
+partition     fd::Descriptors*::close_and_duplicate_if_shared Subsystem
+partition     fd::EntryHandle* Subsystem
+
 # Observers run under their subject's `observers` lock and never reach that subject again: an
 # epoll's ready list only notifies that epoll's waiters, since polling an epoll from another
 # epoll is unimplemented. Remove this if nested epoll is added.
