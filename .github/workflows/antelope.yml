@@ -401,13 +401,26 @@ jobs:
           name: antelope-results
           path: ${{ runner.temp }}/report
 
-      # Keys name the root and the code it was judged at, so verdicts from any branch apply.
+      # Verdicts are kept two ways: in the Actions cache (survives re-runs, which hide a run's
+      # earlier artifacts; scoped to this branch and its base) and in antelope-triage artifacts
+      # (any branch). Keys name the root and the code it was judged at, so any verdict applies.
+      - name: Restore cached verdicts
+        if: steps.report.outcome == 'success'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/verdict-cache
+          key: antelope-verdicts-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: antelope-verdicts-
+
       - name: Fetch cached verdicts
         if: steps.report.outcome == 'success'
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
+          if [ -f "$RUNNER_TEMP/verdict-cache/cache.json" ]; then
+            echo "$RUNNER_TEMP/verdict-cache/cache.json" >> "$RUNNER_TEMP/caches.txt"
+          fi
           mapfile -t ids < <(gh api "repos/$GITHUB_REPOSITORY/actions/artifacts?name=antelope-triage&per_page=10" \
             --jq '.artifacts[] | select(.expired | not) | .id')
           for id in "${ids[@]}"; do
@@ -553,8 +566,18 @@ jobs:
             --plan "$RUNNER_TEMP/plan/plan.json" \
             --verdicts "$RUNNER_TEMP/verdicts" \
             --out "$RUNNER_TEMP/triage" \
+            --repo "$GITHUB_REPOSITORY" \
             --github-output "$GITHUB_OUTPUT"
           cat "$RUNNER_TEMP/triage/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p "$RUNNER_TEMP/verdict-cache"
+          cp "$RUNNER_TEMP/triage/cache.json" "$RUNNER_TEMP/verdict-cache/cache.json"
+
+      - name: Save the verdicts for later runs
+        if: steps.rank.outcome == 'success'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ runner.temp }}/verdict-cache
+          key: antelope-verdicts-${{ github.run_id }}-${{ github.run_attempt }}
 
       # The ranked list, and the verdict cache later runs reuse.
       - name: Upload the ranked triage

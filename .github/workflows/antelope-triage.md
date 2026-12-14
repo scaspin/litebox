@@ -127,6 +127,11 @@ You have no tools. Judge from the code below and reply with the verdict JSON onl
   UNKNOWN if the code below is not enough. If the reported deadlock is false but the code holds a
   lock across blocking I/O, use TRUE_POSITIVE with reason `wrong-kind`.
 - Use a verdict and reason from the guide below.
+- Evidence is the code your verdict rests on, quoted from below: `at` is the file from the
+  section heading and the number at the start of the line (`path:line`, or `path:first-last`
+  for a range). For a deadlock, cite the line where the first guard is taken and the line of
+  the second acquisition (or, for a false positive, the line where the guard is dropped or the
+  instances differ). Never cite a function's signature, or a line that is not shown below.
 
 Your whole reply is this JSON object, with at most two evidence entries:
 

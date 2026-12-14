@@ -18,6 +18,7 @@ import json
 import math
 import pathlib
 import re
+import urllib.parse
 import sys
 import tomllib
 
@@ -565,7 +566,10 @@ def rank(args) -> int:
         verdict = fresh.get(rid) or plan_["cached"].get(rid)
         source = "this run" if rid in fresh else ("cache" if rid in plan_["cached"] else "none")
         new = any(f.get("baseline_state") == "new" for f in fs)
-        primary = next((f["locations"][0] for f in fs if f.get("locations")), None)
+        # The most telling site: an acquisition's own line before a function's definition.
+        sites = [loc for f in fs for loc in f.get("locations", [])]
+        primary = next((loc for loc in sites if loc.get("role") == "acquire"),
+                       sites[0] if sites else None)
         ranked.append({
             "root_id": rid,
             "urgency": urgency(verdict, first["family"], new, len(fs)),
@@ -576,6 +580,7 @@ def rank(args) -> int:
             "findings": len(fs),
             "new": new,
             "where": site_text(primary, short=True) if primary else first.get("location", ""),
+            "at": (primary or {}).get("at"),
             "verdict": verdict,
             "verdict_source": source,
         })
@@ -598,8 +603,10 @@ def rank(args) -> int:
         {"prompt_version": pv, "problems": problems, "roots": ranked}, indent=1, ensure_ascii=False))
     (out / "cache.json").write_text(json.dumps(cache, indent=1, ensure_ascii=False))
     (out / "status.json").write_text(json.dumps(status, indent=1))
-    (out / "summary.md").write_text(render(ranked, problems, plan_, status, limit=None))
-    (out / "comment.md").write_text(render(ranked, problems, plan_, status, limit=args.comment_rows))
+    sha = (plan_.get("context") or {}).get("sha")
+    blob = f"https://github.com/{args.repo}/blob/{sha}" if args.repo and sha else ""
+    (out / "summary.md").write_text(render(ranked, problems, plan_, status, None, blob))
+    (out / "comment.md").write_text(render(ranked, problems, plan_, status, args.comment_rows, blob))
     if args.github_output:
         with open(args.github_output, "a") as gh:
             gh.write(f"failed={'true' if status['failed'] else 'false'}\n")
@@ -611,7 +618,7 @@ def rank(args) -> int:
 
 
 def render(ranked: list[dict], problems: list[str], plan_: dict, status: dict,
-           limit: int | None) -> str:
+           limit: int | None, blob: str = "") -> str:
     titles = {t: title for t, title, _ in TIERS}
     judged_rows = [r for r in ranked if r["tier"] not in UNRANKED]
     counts = {t: sum(r["tier"] == t for r in ranked) for t in titles}
@@ -639,6 +646,27 @@ def render(ranked: list[dict], problems: list[str], plan_: dict, status: dict,
             "triaged yet.** The check passes once every one has a verdict; each push or rerun "
             "triages more.\n")
 
+    def link(text: str, at: dict | None, n: int) -> str:
+        """`text` linked to its line at the analyzed commit, when both are known."""
+        if not (blob and at and at.get("file") and at.get("line")):
+            return md(text, n)
+        return f"[{md(text, n)}]({blob_url(blob, str(at['file']), int(at['line']))})"
+
+    def evidence_links(v: dict) -> str:
+        """Where the verdict's evidence is, linked; says so when the agent cited no code."""
+        out = []
+        for e in (v.get("evidence") or []):
+            c = cited(e.get("at") if isinstance(e, dict) else None)
+            if not c:
+                continue
+            path, line, end = c
+            text = f"{path.rsplit('/', 1)[-1]}:{line}" + (f"-{end}" if end else "")
+            out.append(f"[{md(text, 60)}]({blob_url(blob, path, line, end)})" if blob
+                       else md(text, 60))
+            if len(out) == 2:
+                break
+        return (" Code: " + ", ".join(out)) if out else " _No code cited._"
+
     def table(rows):
         shown = rows if limit is None else rows[:limit]
         lines = ["| # | Urgency | Root | Kind | Subject | Where | Verdict | Why |",
@@ -648,10 +676,11 @@ def render(ranked: list[dict], problems: list[str], plan_: dict, status: dict,
             verdict = (f"{titles[r['tier']]}: {v['verdict']} ({v['confidence']}, {v['reason']})"
                        if v else "not triaged")
             new = " 🆕" if r["new"] else ""
+            why = (md(v["summary"], 220) + evidence_links(v)) if v else ""
             lines.append(
                 f"| {i} | {r['urgency']} | `{r['root_id']}`{new} | {r['kind']} | "
-                f"{md(r['detail'], 60)} | {md(r['where'], 90)} | {md(verdict, 80)} | "
-                f"{md(v['summary'] if v else '', 220)} |")
+                f"{md(r['detail'], 60)} | {link(r['where'], r.get('at'), 90)} | "
+                f"{md(verdict, 80)} | {why} |")
         if limit is not None and len(rows) > limit:
             lines.append(f"\n…and {len(rows) - limit} more in the run's job summary.")
         return lines
@@ -715,13 +744,29 @@ def squash(s: str) -> str:
     return re.sub(r"\s+", "", s or "")
 
 
+def cited(at) -> tuple[str, int, int | None] | None:
+    """An agent's evidence `at` as (path, line, end line): `path:N`, `path:N-M` or
+    `path:N:col`, with any leading `./`. None when it names no file and line."""
+    m = re.fullmatch(r"\s*(?:\./)?([\w./-]+):(\d+)(?:-(\d+)|:\d+)?\s*", str(at or ""))
+    if not m or ".." in m.group(1).split("/"):
+        return None
+    start, end = int(m.group(2)), int(m.group(3)) if m.group(3) else None
+    return m.group(1), start, (end if end and end > start else None)
+
+
+def blob_url(blob: str, path: str, line: int, end: int | None = None) -> str:
+    """The line (or lines) at the analyzed commit."""
+    return (f"{blob}/{urllib.parse.quote(path, safe='/')}#L{line}"
+            + (f"-L{end}" if end else ""))
+
+
 def locate(at: str, snippet: str, source: pathlib.Path | None) -> tuple[str, int] | None:
     """A cited `path:line`, moved to the nearby line that holds its quoted code when the
     source is at hand (agents' line numbers drift by a few lines)."""
-    m = re.match(r"\s*([^:\s]+):(\d+)", at or "")
-    if not m:
+    c = cited(at)
+    if not c:
         return None
-    path, line = m.group(1).removeprefix("./"), int(m.group(2))
+    path, line, _ = c
     want = squash((snippet or "").strip().splitlines()[0] if (snippet or "").strip() else "")[:80]
     f = source / path if source else None
     if want and f and f.is_file():
@@ -769,9 +814,9 @@ def comment_body(r: dict, run_url: str, blob: str = "") -> str:
     ev = [e for e in v.get("evidence", []) if isinstance(e, dict)][:5]
     if ev:
         def at(e):
-            m = re.fullmatch(r"([\w./-]+):(\d+)", e.get("at") or "")
+            c = cited(e.get("at"))
             label = f"`{code(e.get('at'), 100)}`"
-            return f"[{label}]({blob}/{m.group(1)}#L{m.group(2)})" if blob and m else label
+            return f"[{label}]({blob_url(blob, *c)})" if blob and c else label
         lines += ["", "**Evidence:**"] + [
             f"- {at(e)}: `{code(e.get('snippet'), 140)}`" for e in ev]
     if v.get("follow_up"):
@@ -799,7 +844,9 @@ def review(args) -> int:
         for e in v.get("evidence", []):
             if isinstance(e, dict) and (site := locate(e.get("at", ""), e.get("snippet", ""), source)):
                 sites.append(site)
-                evidence.append({**e, "at": f"{site[0]}:{site[1]}"})
+                _, line, end = cited(e.get("at"))  # a cited range keeps its length when moved
+                span = f"-{end + site[1] - line}" if end else ""
+                evidence.append({**e, "at": f"{site[0]}:{site[1]}{span}"})
         v = {**v, "evidence": evidence}
         if not sites:  # the agent cited nothing: fall back to Antelope's own sites
             sites = [(loc["at"]["file"], loc["at"]["line"])
@@ -860,6 +907,7 @@ def main(argv=None) -> int:
     rk.add_argument("--verdicts", required=True, help="directory of <batch>/verdicts.json")
     rk.add_argument("--out", required=True)
     rk.add_argument("--comment-rows", type=int, default=15)
+    rk.add_argument("--repo", help="owner/name, to link each root to its code at the analyzed commit")
     rk.add_argument("--github-output")
     rv = sub.add_parser("review", help="pull request review comments for true positives")
     rv.add_argument("--ranked", required=True, help="ranked.json from rank")

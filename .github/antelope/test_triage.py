@@ -290,6 +290,47 @@ class TriageTest(unittest.TestCase):
         self.assertIn("1 root causes new in this change are not triaged yet",
                       (self.dir / "out" / "comment.md").read_text())
 
+    def test_rows_link_to_the_code(self):
+        fs = [finding("ANT-R-A")]
+        (self.dir / "report.json").write_text(json.dumps({"findings": fs}))
+        triage.main(["plan", "--report", str(self.dir / "report.json"), "--out", str(self.dir / "plan"),
+                     "--context", json.dumps({"sha": "abc123"})])
+        d = self.dir / "verdicts" / "b001"
+        d.mkdir(parents=True)
+        (d / "verdicts.json").write_text(json.dumps([verdict("ANT-R-A", "UNKNOWN", "needs-runtime", "low")]))
+        triage.main(["rank", "--report", str(self.dir / "report.json"),
+                     "--plan", str(self.dir / "plan" / "plan.json"), "--verdicts", str(self.dir / "verdicts"),
+                     "--out", str(self.dir / "out"), "--repo", "o/r"])
+        md = (self.dir / "out" / "comment.md").read_text()
+        self.assertIn("](https://github.com/o/r/blob/abc123/src/a.rs#L9)", md, "Where links to the line")
+        self.assertIn("Code: [a.rs:9](https://github.com/o/r/blob/abc123/src/a.rs#L9)", md,
+                      "the verdict's evidence is linked")
+
+    def test_evidence_ranges_link_and_missing_evidence_is_marked(self):
+        self.assertEqual(triage.cited("./src/a.rs:9-12"), ("src/a.rs", 9, 12))
+        self.assertEqual(triage.cited("src/a.rs:9:14"), ("src/a.rs", 9, None))
+        self.assertIsNone(triage.cited("../etc/passwd:1"))
+        self.assertIsNone(triage.cited("the lock in foo()"))
+        fs = [finding("ANT-R-A"), finding("ANT-R-B", line_hash="h2")]
+        (self.dir / "report.json").write_text(json.dumps({"findings": fs}))
+        triage.main(["plan", "--report", str(self.dir / "report.json"), "--out", str(self.dir / "plan"),
+                     "--batch-size", "2", "--context", json.dumps({"sha": "abc123"})])
+        ranged = verdict("ANT-R-A")
+        ranged["evidence"] = [{"at": "src/fs/resolver.rs:1204-1229", "snippet": "x"}]
+        bare = verdict("ANT-R-B", "UNKNOWN", "needs-runtime", "low")
+        bare["evidence"] = [{"at": "somewhere in k::f", "snippet": "x"}]
+        d = self.dir / "verdicts" / "b001"
+        d.mkdir(parents=True)
+        (d / "verdicts.json").write_text(json.dumps([ranged, bare]))
+        triage.main(["rank", "--report", str(self.dir / "report.json"),
+                     "--plan", str(self.dir / "plan" / "plan.json"), "--verdicts", str(self.dir / "verdicts"),
+                     "--out", str(self.dir / "out"), "--repo", "o/r"])
+        md = (self.dir / "out" / "comment.md").read_text()
+        self.assertIn("[resolver.rs:1204-1229](https://github.com/o/r/blob/abc123/"
+                      "src/fs/resolver.rs#L1204-L1229)", md)
+        row = next(l for l in md.splitlines() if "ANT-R-B" in l)
+        self.assertIn("_No code cited._", row)
+
     def test_cap_limits_agents_per_run(self):
         fs = [finding(f"ANT-R-{i}") for i in range(5)]
         p = self.run_plan(fs, max_roots=3)
